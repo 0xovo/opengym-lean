@@ -31,6 +31,7 @@
 import { firebaseConfig } from './firebase-config.js'
 import { splitState, joinDocs, splitHashes, docIdFor, keyForDocId, entryHash } from './firestore-model.js'
 import { mergeStates } from './sync-merge.js'
+import { linkRedirectOutcome, LINK_NOT_COMPLETED_CODE, LINK_NOT_COMPLETED_TEXT } from './signin-methods.js'
 
 const USERNAME_KEY = 'gym_fb_username'
 const PUSH_DEBOUNCE_MS = 800
@@ -148,12 +149,14 @@ export async function fbLogin(username) {
  *  result is lost — so standalone displays and mobile user agents go through the
  *  redirect, whose result startFirestoreSync collects via getRedirectResult, and
  *  desktop browsers get the popup. */
-function redirectPreferred() {
-  const standalone = (typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+function standaloneDisplay() {
+  return (typeof window !== 'undefined' && typeof window.matchMedia === 'function'
       && window.matchMedia('(display-mode: standalone)').matches)
     || (typeof navigator !== 'undefined' && navigator.standalone === true)
+}
+function redirectPreferred() {
   const mobile = typeof navigator !== 'undefined' && /Android|iPhone|iPad|iPod/i.test(navigator.userAgent || '')
-  return standalone || mobile
+  return standaloneDisplay() || mobile
 }
 
 /** Sign in with Google — native Firebase Auth, no project server function involved.
@@ -175,7 +178,40 @@ export async function fbGoogleLogin() {
 
 // ---- account linking (Settings → Sign-in methods)
 const LINK_REDIRECT_KEY = 'gym_fb_link_redirect'
+// The same "a link attempt is in flight" mark, kept in localStorage: sessionStorage
+// does not reliably survive the trip to Google and back in an installed PWA — the
+// app may be killed while it is away, and the returning page then has no trace that
+// a link was ever attempted. localStorage (the rest-notify persistence style) does
+// survive, and startFirestoreSync reconciles from it on the next start.
+const LINK_PENDING_KEY = 'gym_fb_link_pending'
+// The durable mark carries the attempt's owner and start ({ uid, at } as JSON;
+// builds before this wrote a bare '1', still honoured as an ownerless mark).
+// A mark is only ever read for the account that left it, and only cleared
+// while it still holds the exact value its reader captured: a newer attempt
+// starting mid-reconciliation writes a fresh value, and that value is the
+// newer attempt's to clear, never the older reader's.
+const readLinkPendingRaw = () => { try { return localStorage.getItem(LINK_PENDING_KEY) } catch { return null } }
+const parseLinkPending = raw => {
+  if (!raw) return null
+  if (raw === '1') return { uid: null, at: 0 }
+  try { const v = JSON.parse(raw); return v && typeof v === 'object' ? { uid: v.uid || null, at: v.at || 0 } : null } catch { return null }
+}
+const readLinkPending = () => parseLinkPending(readLinkPendingRaw())
+const setLinkPending = uid => { try { localStorage.setItem(LINK_PENDING_KEY, JSON.stringify({ uid: uid || null, at: Date.now() })) } catch { /* the sessionStorage mark below still covers the same-tab return */ } }
+const clearLinkPending = () => { try { localStorage.removeItem(LINK_PENDING_KEY) } catch { /* nothing to clear */ } }
+const sessionLinkFlagged = () => { try { return sessionStorage.getItem(LINK_REDIRECT_KEY) === '1' } catch { return false } }
+const clearSessionLinkFlag = () => { try { sessionStorage.removeItem(LINK_REDIRECT_KEY) } catch { /* nothing to clear */ } }
+
 let redirectOutcomePromise = null // set by startFirestoreSync from getRedirectResult
+// The reconciled link outcome: undefined until startFirestoreSync has decided what
+// a pending link attempt came to, then { ok: true } | { error: true, code, message }
+// | null. fbLinkOutcome hands it out once.
+let linkOutcome = undefined
+let linkOutcomePromise = null
+// Resolved by the first onAuthStateChanged with the described user (or null): the
+// reconciliation needs the account's providers as they stand after the return.
+let firstAuthResolve = null
+const firstAuthPromise = new Promise(r => { firstAuthResolve = r })
 
 /** Link Google to the signed-in account. The uid does not change, so the account's
  *  data under users/{uid} is untouched; this only adds a way in. On the redirect
@@ -186,9 +222,35 @@ export async function fbLinkGoogle() {
   if (!auth.currentUser) throw new Error('Sign in first')
   const authMod = authModCache || (await import('firebase/auth'))
   const provider = new authMod.GoogleAuthProvider()
+  // A fresh attempt buries the marks of any earlier one: a stale pending mark
+  // must never be reconciled as this attempt's outcome on a later start.
+  clearLinkPending()
+  clearSessionLinkFlag()
+  if (standaloneDisplay()) {
+    // The home-screen app is where the redirect leg loses the completion:
+    // the round trip crosses storage contexts, getRedirectResult comes back
+    // null with no error, and the link silently never registers (2026-11-07). A popup answers in THIS page instead: it resolves once
+    // the link is on the account (refresh, and the card re-reads its list)
+    // or rejects with a code the card can say out loud. Sign-in keeps the
+    // redirect (fbGoogleLogin): a lost sign-in result still leaves the
+    // session itself to be picked up by onAuthStateChanged, while a lost
+    // link result left no trace at all.
+    await authMod.linkWithPopup(auth.currentUser, provider)
+    refreshFbUser()
+    return { redirect: false, popup: true }
+  }
   if (redirectPreferred()) {
     try { sessionStorage.setItem(LINK_REDIRECT_KEY, '1') } catch { /* the outcome is a nicety, the link itself still lands */ }
-    await authMod.linkWithRedirect(auth.currentUser, provider)
+    setLinkPending(auth.currentUser?.uid)
+    try {
+      await authMod.linkWithRedirect(auth.currentUser, provider)
+    } catch (e) {
+      // The attempt never left (a code Firebase throws before navigating):
+      // the marks must not survive it and be reconciled as a return later.
+      clearLinkPending()
+      clearSessionLinkFlag()
+      throw e
+    }
     return { redirect: true }
   }
   await authMod.linkWithPopup(auth.currentUser, provider)
@@ -198,15 +260,44 @@ export async function fbLinkGoogle() {
 
 /** The outcome of a Google LINK redirect once this page has come back from it:
  *  { ok: true } | { error: true, code, message } | null when no link redirect is
- *  pending. Consumed by the Sign-in methods card, once per return. */
+ *  pending. Consumed by the Sign-in methods card, once per return.
+ *
+ *  The answer normally comes from the startup reconciliation in startFirestoreSync,
+ *  which decides from the durable pending mark, the account's providers as they now
+ *  stand, and the collected redirect result (lib/signin-methods.js decides) — so a
+ *  return that lost the redirect result itself on iOS still resolves: Google on the
+ *  account means the link landed, and a redirect error is still said, once. */
 export async function fbLinkOutcome() {
+  if (linkOutcome !== undefined) { const v = linkOutcome; linkOutcome = undefined; return v }
+  const myMark = readLinkPending()
+  if (!myMark && !sessionLinkFlagged()) return null
+  // A mark left by a DIFFERENT account has nothing to say to this one: the
+  // startup path clears it if it is still the standing value; here it is
+  // simply not this account's outcome.
+  if (myMark?.uid && currentFbUser() && myMark.uid !== currentFbUser().uid) return null
+  if (linkOutcomePromise) {
+    // The card mounted while the reconciliation is still running: wait for it
+    // rather than guess, then hand out what it decided.
+    await linkOutcomePromise.catch(() => {})
+    if (linkOutcome !== undefined) { const v = linkOutcome; linkOutcome = undefined; return v }
+    return null
+  }
+  // Sync never started in this page (the module was loaded only for the card):
+  // decide from the marks and the collected redirect result directly, with
+  // the same decision the startup path makes.
   let flagged = false
   try {
     flagged = sessionStorage.getItem(LINK_REDIRECT_KEY) === '1'
     if (flagged) sessionStorage.removeItem(LINK_REDIRECT_KEY)
   } catch { /* storage unavailable: nothing to collect */ }
-  if (!flagged || !redirectOutcomePromise) return null
-  return redirectOutcomePromise
+  const mark = readLinkPending()
+  const pending = flagged || !!mark
+  if (!pending || !redirectOutcomePromise) return null
+  if (mark?.uid && currentFbUser() && mark.uid !== currentFbUser().uid) return null
+  const rawAtStart = readLinkPendingRaw()
+  const redirect = await redirectOutcomePromise
+  if (readLinkPendingRaw() === rawAtStart) clearLinkPending()
+  return linkRedirectOutcome({ pending, providers: currentFbUser()?.providers || [], redirect })
 }
 
 /** Unlink Google from the signed-in account. The passkey guard lives in the UI and,
@@ -304,13 +395,58 @@ export function startFirestoreSync(useStore) {
     // for whoever asked for it (fbLinkOutcome, read by Settings → Sign-in methods).
     if (typeof authModCache.getRedirectResult === 'function') {
       redirectOutcomePromise = authModCache.getRedirectResult(auth)
-        .then(r => (r ? { ok: true } : null))
+        .then(r => (r ? {
+          ok: true,
+          operationType: r.operationType || '',
+          providers: (r.user?.providerData || []).map(p => p.providerId),
+        } : null))
         .catch(e => {
           console.warn('[fb-sync] redirect failed', e)
           return { error: true, code: e?.code || '', message: e?.message || '' }
         })
     }
+    // Pending-link reconciliation: if a Google link attempt was marked pending
+    // before this page last left for Google, decide what came of it once both the
+    // redirect result and the first auth state are in. The marks are consumed here
+    // either way, so the question is asked exactly once per attempt.
+    if (redirectOutcomePromise) {
+      linkOutcomePromise = (async () => {
+        // Capture the attempt this return belongs to BEFORE awaiting: the
+        // marks are read once, for the account that left them, and cleared
+        // at the end only while they still hold the captured value.
+        const markRaw = readLinkPendingRaw()
+        const mark = parseLinkPending(markRaw)
+        const hadSession = sessionLinkFlagged()
+        const redirect = await redirectOutcomePromise
+        const user = await firstAuthPromise
+        const foreign = !!mark?.uid && (!user || mark.uid !== user.uid)
+        const pending = !foreign && (!!mark || hadSession)
+        // The first auth snapshot can predate the link landing (the listener
+        // is not guaranteed to refire for a link): reload the live user and
+        // decide from what the account holds NOW, not from that snapshot.
+        let providers = user?.providers || []
+        if (pending && user && auth?.currentUser && auth.currentUser.uid === user.uid
+            && typeof auth.currentUser.reload === 'function') {
+          try {
+            await auth.currentUser.reload()
+            providers = describeUser(auth.currentUser)?.providers || providers
+          } catch { /* the snapshot and the credential still get their say */ }
+        }
+        const out = linkRedirectOutcome({ pending, providers, redirect })
+        if (readLinkPendingRaw() === markRaw) { clearLinkPending(); clearSessionLinkFlag() }
+        if (out && out.ok) refreshFbUser()
+        linkOutcome = out
+        return out
+      })().catch(() => {
+        // A reconciliation that itself failed must not go silent while an
+        // attempt stands marked: it is the did-not-finish answer.
+        linkOutcome = (readLinkPendingRaw() !== null || sessionLinkFlagged())
+          ? { error: true, code: LINK_NOT_COMPLETED_CODE, message: LINK_NOT_COMPLETED_TEXT }
+          : null
+      })
+    }
     onAuthStateChanged(auth, user => {
+      if (firstAuthResolve) { const r = firstAuthResolve; firstAuthResolve = null; r(user ? describeUser(user) : null) }
       if (user) {
         setFbUser(describeUser(user))
         attach(useStore, user.uid).catch(e => console.warn('[fb-sync] attach failed', e))

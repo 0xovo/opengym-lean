@@ -101,6 +101,66 @@ describe('SignInMethods', () => {
     expect(mocks.toast).toHaveBeenCalledWith('Google linked')
   })
 
+  it('a redirect return whose list fetch raced the link still lands on Linked (the outcome re-reads the list)', async () => {
+    mocks.user = passkeyUser
+    let calls = 0
+    mocks.fbSignInMethods.mockImplementation(async () => (++calls < 2
+      ? { username: 'Alex', providers: [], passkeys: [cred('cred-1')] }
+      : { username: 'Alex', providers: ['google.com'], passkeys: [cred('cred-1')] }))
+    mocks.fbLinkOutcome.mockImplementation(async () => ({ ok: true }))
+    await render()
+    await act(async () => {})
+    await act(async () => {})
+    expect(host.textContent).not.toContain('Not linked')
+    expect(mocks.toast).toHaveBeenCalledWith('Google linked')
+  })
+
+  it('a did-not-finish return is said in the card, and its retry links for real', async () => {
+    mocks.user = passkeyUser
+    mocks.methods = { username: 'Alex', providers: [], passkeys: [cred('cred-1')] }
+    mocks.fbLinkOutcome.mockImplementation(async () => ({ error: true, code: 'auth/link-not-completed', message: 'The Google link did not finish. Try again.' }))
+    mocks.fbLinkGoogle.mockImplementation(async () => {
+      mocks.methods = { username: 'Alex', providers: ['google.com'], passkeys: [cred('cred-1')] }
+      return { redirect: false, popup: true }
+    })
+    await render()
+    await act(async () => {})
+    await act(async () => {})
+    expect(host.textContent).toContain('The Google link did not finish. Try again.')
+    const retry = btn('Try again')
+    expect(retry).toBeTruthy()
+    await click(retry)
+    expect(mocks.fbLinkGoogle).toHaveBeenCalled()
+    expect(host.textContent).not.toContain('Not linked')
+    expect(host.textContent).not.toContain('did not finish')
+  })
+
+  it('a stale error outcome loses to a fresh list that shows Google linked', async () => {
+    mocks.user = passkeyUser
+    let calls = 0
+    mocks.fbSignInMethods.mockImplementation(async () => (++calls < 2
+      ? { username: 'Alex', providers: [], passkeys: [cred('cred-1')] }
+      : { username: 'Alex', providers: ['google.com'], passkeys: [cred('cred-1')] }))
+    mocks.fbLinkOutcome.mockImplementation(async () => ({ error: true, code: 'auth/credential-already-in-use', message: 'Firebase: Error (auth/credential-already-in-use).' }))
+    await render()
+    await act(async () => {})
+    await act(async () => {})
+    expect(host.textContent).not.toContain('Not linked')
+    expect(host.textContent).not.toContain('already used by another account')
+    expect(mocks.toast).toHaveBeenCalledWith('Google linked')
+    expect(mocks.toast).not.toHaveBeenCalledWith('That Google account is already used by another account.')
+  })
+
+  it('an outcome that fails to collect is shown in the card, not swallowed', async () => {
+    mocks.user = passkeyUser
+    mocks.methods = { username: 'Alex', providers: [], passkeys: [cred('cred-1')] }
+    mocks.fbLinkOutcome.mockImplementation(async () => { throw Object.assign(new Error('Firebase: Error (auth/network-request-failed).'), { code: 'auth/network-request-failed' }) })
+    await render()
+    await act(async () => {})
+    await act(async () => {})
+    expect(host.textContent).toContain('The network failed. Check your connection and try again.')
+  })
+
   it('a Google account already in use by someone else gets the plain message, not the raw error', async () => {
     mocks.user = passkeyUser
     mocks.methods = { username: 'Alex', providers: [], passkeys: [cred('cred-1')] }
@@ -108,6 +168,39 @@ describe('SignInMethods', () => {
     await render()
     await click(btn('Link Google'))
     expect(mocks.toast).toHaveBeenCalledWith('That Google account is already used by another account.')
+    // …and the same sentence stands in the card, not only in the passing toast.
+    expect(host.textContent).toContain('That Google account is already used by another account.')
+  })
+
+  it('an address Firebase has not approved gets its plain sentence, not the raw error', async () => {
+    mocks.user = passkeyUser
+    mocks.methods = { username: 'Alex', providers: [], passkeys: [cred('cred-1')] }
+    mocks.fbLinkGoogle.mockImplementation(async () => { throw Object.assign(new Error('Firebase: Error (auth/auth-domain-config-required).'), { code: 'auth/auth-domain-config-required' }) })
+    await render()
+    await click(btn('Link Google'))
+    expect(mocks.toast).toHaveBeenCalledWith('This address is not approved for Google sign-in.')
+    expect(mocks.toast).not.toHaveBeenCalledWith(expect.stringContaining('Firebase: Error'))
+  })
+
+  it('an unlisted Firebase code gets the generic sentence with the code kept visible', async () => {
+    mocks.user = passkeyUser
+    mocks.methods = { username: 'Alex', providers: [], passkeys: [cred('cred-1')] }
+    mocks.fbLinkGoogle.mockImplementation(async () => { throw Object.assign(new Error('Firebase: Error (auth/too-many-requests).'), { code: 'auth/too-many-requests' }) })
+    await render()
+    await click(btn('Link Google'))
+    expect(mocks.toast).toHaveBeenCalledWith('Something went wrong with Google sign-in. (auth/too-many-requests)')
+  })
+
+  it('a pending link that came back with an error is reported in plain words, once, on the next view', async () => {
+    mocks.user = passkeyUser
+    mocks.methods = { username: 'Alex', providers: [], passkeys: [cred('cred-1')] }
+    mocks.fbLinkOutcome.mockImplementation(async () => ({ error: true, code: 'auth/credential-already-in-use', message: 'Firebase: Error (auth/credential-already-in-use).' }))
+    await render()
+    await act(async () => {})
+    await act(async () => {})
+    expect(mocks.toast).toHaveBeenCalledWith('That Google account is already used by another account.')
+    expect(mocks.toast).not.toHaveBeenCalledWith(expect.stringContaining('Firebase: Error'))
+    expect(host.textContent).toContain('That Google account is already used by another account.')
   })
 
   it('a Google-first account: unlink is locked, and the first passkey asks for a username', async () => {
@@ -143,7 +236,7 @@ describe('SignInMethods', () => {
   })
 
   it('with Google linked, the last passkey CAN be removed and Google CAN be unlinked', async () => {
-    mocks.user = { ...passkeyUser, email: 'alex@example.com', providers: ['google.com'] }
+    mocks.user = { ...passkeyUser, email: 'alex@gmail.com', providers: ['google.com'] }
     mocks.methods = { username: 'Alex', providers: ['google.com'], passkeys: [cred('cred-1')] }
     await render()
     expect(btn('Remove').disabled).toBe(false)

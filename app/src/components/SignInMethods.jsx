@@ -29,39 +29,79 @@ const when = ts => {
 
 const rowStyle = { display: 'flex', alignItems: 'center', gap: 12, padding: '10px 0' }
 
+// What the person is told when a Google link fails: the plain sentence for a
+// code people can act on (lib/signin-methods.js), else null and the caller
+// falls back to the error's own message.
+const linkErrText = e => {
+  const friendly = e?.code ? googleLinkErrorText(e.code) : null
+  return friendly ? t(friendly) : null
+}
+
 export default function SignInMethods() {
   const toast = useUI(s => s.toast)
   const { mod, auth } = useFb()
   const [data, setData] = useState(null) // { username, providers, passkeys } from the server
   const [loadErr, setLoadErr] = useState('')
+  const [linkError, setLinkError] = useState('') // a link failure said in the card, not only in a toast
   const [busy, setBusy] = useState(false)
   const [name, setName] = useState('')
   const [askName, setAskName] = useState(false)
   const outcomeTaken = useRef(false)
+  // A link message belongs to the account that earned it: when the account
+  // changes in place, the old account's failure must not render in the new
+  // account's card (its Try again would link Google to the wrong account).
+  const authUid = auth.user?.uid || null
+  useEffect(() => { setLinkError('') }, [authUid])
 
   const load = useCallback(async () => {
-    if (!mod || !auth.user) return
-    try { setData(await mod.fbSignInMethods()); setLoadErr('') }
-    catch (e) { setLoadErr(e?.message || t('Something went wrong')) }
+    if (!mod || !auth.user) return null
+    try { const next = await mod.fbSignInMethods(); setData(next); setLoadErr(''); return next }
+    catch (e) { setLoadErr(e?.message || t('Something went wrong')); return null }
   }, [mod, auth.user])
 
   useEffect(() => { load() }, [load])
 
-  // Coming back from a Google link redirect: report how it went, then re-read the list
-  // (the link itself already landed on the account while we were away).
+  // Coming back from a Google link redirect: report how it went in the card
+  // (a toast alone is how the did-not-finish return once passed unnoticed),
+  // and re-read the list for EVERY outcome, not just success: the fetch that
+  // raced the return can be holding the pre-link answer, and the account as
+  // the server now holds it outranks a stale outcome either way.
   useEffect(() => {
     if (!mod || outcomeTaken.current) return
     outcomeTaken.current = true
-    mod.fbLinkOutcome().then(out => {
-      if (!out) return
-      if (out.error) toast(googleLinkErrorText(out.code) ? t(googleLinkErrorText(out.code)) : (out.message || t('Something went wrong')))
-      else { toast(t('Google linked')); load() }
-    }).catch(() => {})
+    let cancelled = false
+    const collect = async attempt => {
+      let out
+      try { out = await mod.fbLinkOutcome() } catch (e) {
+        // Collecting the outcome is part of the link: its failure is shown in
+        // the card like any other link failure, never swallowed.
+        if (!cancelled) setLinkError(linkErrText(e) || e?.message || t('Something went wrong'))
+        return
+      }
+      if (cancelled) return
+      if (!out) {
+        // Asked too early (the sync startup had not collected the return
+        // yet): ask once more shortly, or a landed outcome would sit unread
+        // for the rest of this mount.
+        if (attempt === 0) setTimeout(() => { if (!cancelled) collect(1) }, 1500)
+        return
+      }
+      const fresh = await load()
+      if (cancelled) return
+      if (fresh && deriveSignInMethods(fresh).googleLinked) { setLinkError(''); toast(t('Google linked')); return }
+      if (out.error) {
+        const text = linkErrText(out) || out.message || t('Something went wrong')
+        setLinkError(text)
+        toast(text)
+      } else { setLinkError(''); toast(t('Google linked')) }
+    }
+    collect(0)
+    return () => { cancelled = true }
   }, [mod, load, toast])
 
   if (!mod || !auth.user) return null
 
-  const run = async (fn, okMsg, after) => {
+  const run = async (fn, okMsg, after, onError) => {
     setBusy(true)
     try {
       const out = await fn()
@@ -71,9 +111,17 @@ export default function SignInMethods() {
       load()
     } catch (e) {
       if (e?.name === 'NotAllowedError' || e?.name === 'AbortError') return
-      const friendly = e?.code ? googleLinkErrorText(e.code) : null
-      toast(friendly ? t(friendly) : (e?.message || t('Something went wrong')))
+      const text = linkErrText(e) || e?.message || t('Something went wrong')
+      if (onError) onError(text)
+      toast(text)
     } finally { setBusy(false) }
+  }
+
+  // Starting a link attempt clears the last one's message; a failure lands
+  // in the card (setLinkError) as well as the toast, with the retry below.
+  const linkGoogle = () => {
+    setLinkError('')
+    return run(() => mod.fbLinkGoogle(), t('Google linked'), null, text => setLinkError(text))
   }
 
   const methods = data ? deriveSignInMethods(data) : null
@@ -98,6 +146,12 @@ export default function SignInMethods() {
       <div className="muted small" style={{ marginBottom: 6 }}>
         {t('The ways you can sign in to this account. Your plan and workouts stay the same whichever you use.')}
       </div>
+      {linkError && (
+        <div role="alert" style={{ display: 'flex', alignItems: 'center', gap: 10, marginBottom: 10 }}>
+          <div className="small grow" style={{ color: 'var(--red)' }}>{linkError}</div>
+          <Button disabled={busy} onClick={linkGoogle}>{t('Try again')}</Button>
+        </div>
+      )}
       {!data && !loadErr && <div className="muted small">{t('Loading…')}</div>}
       {!data && loadErr && <>
         <div className="small" style={{ color: 'var(--red)', marginBottom: 10 }}>{loadErr}</div>
@@ -112,7 +166,7 @@ export default function SignInMethods() {
           </div>
           {methods.googleLinked
             ? <Button variant="ghost" disabled={busy || !canUnlinkGoogle(methods)} onClick={unlinkGoogle}>{t('Unlink')}</Button>
-            : <Button disabled={busy} onClick={() => run(() => mod.fbLinkGoogle(), t('Google linked'))}>{t('Link Google')}</Button>}
+            : <Button disabled={busy} onClick={linkGoogle}>{t('Link Google')}</Button>}
         </div>
         {/* Passkeys */}
         {data.passkeys.map(c => (
