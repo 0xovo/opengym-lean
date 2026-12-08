@@ -236,6 +236,18 @@ button.conn:active{filter:brightness(1.12)}
 @supports not ((backdrop-filter:blur(1px)) or (-webkit-backdrop-filter:blur(1px))){
   .sat-shield{background:var(--bg)}
 }
+/* The one-time token reveal (Settings, Agent connections). It opens mid-page,
+   above the form that made it, and its first line is the one that says the
+   token is shown once — so when the panel is scrolled to the top of the
+   screen, the scroll margin lands it below the status bar and the connection
+   bar instead of flush under the clock (owner report 2026-11-06: the reveal
+   opened with its first lines under the clock). Its lines wrap on natural
+   break points first and only split a word that cannot fit whole
+   (overflow-wrap:anywhere): word-break:break-all shattered the token, the
+   address and the config mid-word at the box edge, and a config the user has
+   to copy faithfully has to stay readable. */
+.agent-reveal{scroll-margin-top:calc(var(--sat) + var(--conn) + 12px)}
+.agent-reveal code,.agent-reveal pre{overflow-wrap:anywhere}
 /* large title, the way a nav bar does it */
 .hdr{display:flex;align-items:flex-end;justify-content:space-between;gap:12px;margin:8px 0 18px}
 /* The title block gives way, the button on the right never does: a flex item will not shrink

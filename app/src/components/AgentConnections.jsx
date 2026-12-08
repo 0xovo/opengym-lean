@@ -128,19 +128,19 @@ export default function AgentConnections() {
             <Button variant="ghost" disabled={busy} onClick={() => revoke(tk)}>{t('Revoke')}</Button>
           </div>
         ))}
-        {created && <div style={{ borderTop: '1px solid var(--line)', paddingTop: 12, marginTop: 4 }}>
+        {created && <div className="agent-reveal" style={{ borderTop: '1px solid var(--line)', paddingTop: 12, marginTop: 4 }}>
           <div className="small" style={{ marginBottom: 8 }}>{t('Copy this token now. It will not be shown again.')}</div>
           <div style={{ display: 'flex', gap: 8, alignItems: 'flex-start', marginBottom: 10 }}>
-            <code style={{ flex: 1, wordBreak: 'break-all', fontSize: 12 }}>{created.token}</code>
+            <code style={{ flex: 1, fontSize: 12 }}>{created.token}</code>
             <Button size="sm" onClick={() => copy(created.token)}>{t('Copy')}</Button>
           </div>
           <div className="muted small">{t('MCP address')}</div>
           <div style={{ display: 'flex', gap: 8, alignItems: 'center', marginBottom: 10 }}>
-            <code style={{ flex: 1, wordBreak: 'break-all', fontSize: 12 }}>{url}</code>
+            <code style={{ flex: 1, fontSize: 12 }}>{url}</code>
             <Button size="sm" onClick={() => copy(url)}>{t('Copy')}</Button>
           </div>
           <div className="muted small">{t('Client config')}</div>
-          <pre style={{ whiteSpace: 'pre-wrap', wordBreak: 'break-all', fontSize: 11, margin: '6px 0' }}>{clientConfig(url, created.token)}</pre>
+          <pre style={{ whiteSpace: 'pre-wrap', fontSize: 11, margin: '6px 0' }}>{clientConfig(url, created.token)}</pre>
           <Button size="sm" onClick={() => copy(clientConfig(url, created.token))}>{t('Copy')}</Button>
         </div>}
         <div style={{ borderTop: created ? 'none' : '1px solid var(--line)', paddingTop: 12, marginTop: 4 }}>

@@ -114,6 +114,28 @@ describe('AgentConnections', () => {
     expect(host.textContent).toContain('Bearer gym_agent_raw_once')
   })
 
+  it('shows the reveal in an .agent-reveal panel with no break-all wrapping left inline', async () => {
+    mocks.user = user
+    mocks.tokens = []
+    await render()
+    const input = host.querySelector('input')
+    await act(async () => {
+      const set = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set
+      set.call(input, 'My laptop')
+      input.dispatchEvent(new window.Event('input', { bubbles: true }))
+    })
+    await click(btn('Create token'))
+    const panel = host.querySelector('.agent-reveal')
+    expect(panel).not.toBe(null)
+    expect(panel.textContent).toContain('gym_agent_raw_once')
+    // The wrap discipline lives in index.css (.agent-reveal); an inline
+    // break-all on the token, the address or the config would override it
+    // and go back to shattering the lines mid-word at the box edge.
+    const wrapped = [...panel.querySelectorAll('code, pre')]
+    expect(wrapped.length).toBe(3)
+    for (const el of wrapped) expect(el.style.wordBreak).toBe('')
+  })
+
   it('revokes through the confirm sheet, scoped to that token id', async () => {
     mocks.user = user
     mocks.tokens = [tk('tok-1')]
