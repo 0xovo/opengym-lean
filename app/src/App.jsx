@@ -216,6 +216,9 @@ function Shell() {
       {/* Outside #app: the view's fade-in animates a transform, and a fixed element inside it
           would ride along with the page for the length of it. Decides for itself when to show —
           including on the sign-in screen, when the server has just ended the session. */}
+      {/* the status bar's ground while the page scrolls under it (index.css .sat-shield);
+          the banner covers the band only while it is up, this one is always mounted */}
+      <div className="sat-shield" aria-hidden="true" />
       <SyncBanner />
       {!noTabs && <TabBar onStart={startFlow} />}
       <RestTimer />

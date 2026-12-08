@@ -219,6 +219,23 @@ button.conn:active{filter:brightness(1.12)}
 @supports not ((backdrop-filter:blur(1px)) or (-webkit-backdrop-filter:blur(1px))){
   .conn-bar{background:var(--bg)}
 }
+/* The status bar's ground, held while the page scrolls. #app's top padding clears the
+   status bar only at rest: the padding belongs to the page, so it scrolls away and the
+   title runs straight under the clock (owner report 2026-11-04, the day the permanent
+   guest banner stopped masking it). The connection bar covers the band while it is up,
+   but a signed-in, backed-up app shows nothing there. This strip is always mounted:
+   exactly the inset tall, the page's own ground and blur like the connection bar, over
+   the scrolled page and under that bar (45). No inset — a desktop, a browser that keeps
+   the page below its own chrome — and it is 0 tall and paints nothing. */
+.sat-shield{
+  position:fixed;top:0;inset-inline-start:0;inset-inline-end:0;height:var(--sat);z-index:44;
+  pointer-events:none;
+  background:color-mix(in srgb,var(--bg) 94%,transparent);
+  -webkit-backdrop-filter:saturate(180%) blur(10px);backdrop-filter:saturate(180%) blur(10px);
+}
+@supports not ((backdrop-filter:blur(1px)) or (-webkit-backdrop-filter:blur(1px))){
+  .sat-shield{background:var(--bg)}
+}
 /* large title, the way a nav bar does it */
 .hdr{display:flex;align-items:flex-end;justify-content:space-between;gap:12px;margin:8px 0 18px}
 /* The title block gives way, the button on the right never does: a flex item will not shrink
