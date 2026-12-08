@@ -3451,3 +3451,75 @@ describe('the workout screen chrome', () => {
     expect(container.querySelector('.wthumb')).toBeNull()
   })
 })
+
+// Unchecking a set takes back the rest that set's tick started (2026-11-04): the
+// countdown and its bookings belong to the set that earned them, so the untick stops the
+// rest through stopRest, the one cancel Skip and set removal already share. The timer's
+// own forIdx/forSet say which set started it, so only that set's untick can stop it.
+describe('unchecking a set stops the rest it started', () => {
+  const runningRest = forSet => ({ left: 80, total: 90, endsAt: Date.now() + 80_000, forIdx: 0, forSet })
+
+  it('stops the running rest when its own set is unticked', async () => {
+    await mount([exercise('current', [false, false, false])])
+    await toggleSet(0)
+    expect(mocks.startRest).toHaveBeenCalledWith(90, 0, { forSet: 0 })
+    mocks.timer = runningRest(0)
+    await rerender()
+    await toggleSet(0)
+    expect(mocks.S.active.entries[0].sets[0].done).toBe(false)
+    expect(mocks.stopRest).toHaveBeenCalledTimes(1)
+    expect(mocks.timer).toBeNull()
+  })
+
+  it('leaves a rest a later set started alone when an earlier set is unticked', async () => {
+    await mount([exercise('current', [false, false, false])])
+    await toggleSet(0)
+    mocks.timer = runningRest(0)
+    await toggleSet(1)
+    expect(mocks.startRest).toHaveBeenLastCalledWith(90, 0, { forSet: 1 })
+    const later = runningRest(1)
+    mocks.timer = later
+    await rerender()
+    await toggleSet(0)
+    expect(mocks.S.active.entries[0].sets[0].done).toBe(false)
+    expect(mocks.stopRest).not.toHaveBeenCalled()
+    expect(mocks.timer).toBe(later)
+  })
+
+  it('does nothing when the rest was already stopped by hand', async () => {
+    await mount([exercise('current', [false, false, false])])
+    await toggleSet(0)
+    mocks.timer = runningRest(0)
+    mocks.stopRest()
+    expect(mocks.timer).toBeNull()
+    mocks.stopRest.mockClear()
+    await rerender()
+    await toggleSet(0)
+    expect(mocks.S.active.entries[0].sets[0].done).toBe(false)
+    expect(mocks.stopRest).not.toHaveBeenCalled()
+  })
+
+  it('leaves a rest that already ran out (Ready) standing when its set is unticked', async () => {
+    await mount([exercise('current', [true, false, false])])
+    const ready = { left: 0, total: 90, endsAt: Date.now() - 1000, forIdx: 0, forSet: 0, ready: true }
+    mocks.timer = ready
+    await toggleSet(0)
+    expect(mocks.S.active.entries[0].sets[0].done).toBe(false)
+    expect(mocks.stopRest).not.toHaveBeenCalled()
+    expect(mocks.timer).toBe(ready)
+  })
+
+  it('starts a fresh rest when the set is checked again after the untick', async () => {
+    await mount([exercise('current', [false, false, false])])
+    await toggleSet(0)
+    mocks.timer = runningRest(0)
+    await rerender()
+    await toggleSet(0)
+    expect(mocks.stopRest).toHaveBeenCalledTimes(1)
+    expect(mocks.timer).toBeNull()
+    await toggleSet(0)
+    expect(mocks.S.active.entries[0].sets[0].done).toBe(true)
+    expect(mocks.startRest).toHaveBeenCalledTimes(2)
+    expect(mocks.startRest).toHaveBeenLastCalledWith(90, 0, { forSet: 0 })
+  })
+})

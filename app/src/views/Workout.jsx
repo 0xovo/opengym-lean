@@ -1629,7 +1629,7 @@ function ActiveWorkout() {
     if (typeof document !== 'undefined') { const a = document.activeElement; if (a && (a.tagName === 'INPUT' || a.tagName === 'TEXTAREA')) a.blur?.() }
     const m = modeAt(idx)
     const cardioEntry = m === 'cardio'
-    let exJustDone = false, workoutDone = false, checked = false
+    let exJustDone = false, workoutDone = false, checked = false, unchecked = false
     update(s => {
       const e = s.active.entries[idx]
       // A per-side tick flips just that side; the row's own `done` (both sides) is then
@@ -1637,6 +1637,9 @@ function ActiveWorkout() {
       if (side) e.sets[i] = toggleSide(e.sets[i], side)
       else e.sets[i].done = !e.sets[i].done
       checked = e.sets[i].done
+      // The flip took a tick away - this row's, or one side of it. Whether the rest that
+      // tick started has to go with it is decided once the update lands, below.
+      unchecked = side ? !e.sets[i].sides[side].done : !checked
       // When the work happened, for the session's end (lib/finish-workout.js sessionEnd).
       if (!editing && (side ? e.sets[i].sides[side].done : checked)) e.sets[i].at = Date.now()
       // A finished row has no use for a plan set aside by a hold that did not finish.
@@ -1658,6 +1661,17 @@ function ActiveWorkout() {
       }
     }, true)
     if (editing) return
+    // A tick taken back takes its rest back with it. The countdown, the wake lock and the
+    // bookings (the local alert, the server's push) were all started by that set's tick,
+    // so unticking the set stops the rest through stopRest - the same cancel the bar's
+    // Skip takes, tearing every booking down the same way. The timer's own forIdx/forSet
+    // say which set started it: a rest another set started is not this set's to stop, and
+    // one that already ran out (ready) has nothing left to cancel - its bookings were
+    // called off as it ended, and its bar stays until it is dismissed.
+    if (unchecked) {
+      const rest = useUI.getState().timer
+      if (rest && !rest.ready && rest.forIdx === idx && rest.forSet === i) stopRest()
+    }
     if (workoutDone) workoutCompleteSheet()
     else if (exJustDone && cardioEntry) useUI.getState().toast(t('Cardio logged'))
     else if (exJustDone && m === 'time') useUI.getState().toast(t('Hold logged'))
