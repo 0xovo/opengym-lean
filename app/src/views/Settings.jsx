@@ -24,10 +24,10 @@ import { t, tn, LANGS, INSTR_LANGS, EXERCISE_NAME_LANGS, baseLang, dateLocale } 
 import { effectiveLang } from '../lib/default-lang.js'
 import { DEMO, REPO } from '../lib/demo.js'
 import { FIREBASE_MODE, firebaseEnabled } from '../lib/firebase-config.js'
-import FirebaseAccount from '../components/FirebaseAccount.jsx'
+import FirebaseAccount, { useFbAuth, sessionLabel } from '../components/FirebaseAccount.jsx'
 import SignInMethods from '../components/SignInMethods.jsx'
 import AgentConnections, { AgentConnectionsNote } from '../components/AgentConnections.jsx'
-import { MOBILE, isAndroid, shareExport, shareExportBlob, syncReminder } from '../lib/mobile.js'
+import { MOBILE, isAndroid, shareExport, shareExportBlob, shareDismissed, syncReminder } from '../lib/mobile.js'
 import { NUDGE_COPY, NUDGE_TONES, toneOf } from '../lib/nudge.js'
 import { referencedFiles } from '../lib/media-refs.js'
 import { mediaStore } from '../lib/media-store.js'
@@ -48,6 +48,7 @@ import { passwordOn, PasswordRow, openPasswordSignIn, openPasswordRegister } fro
 import { usePasskeys, PasskeysRow, DeviceLinkRow, openDeviceLinkRedeem } from '../components/Passkeys.jsx'
 import { Section, Row, SelectRow, Switch, Segmented, Button, TextField, SearchField } from '../components/ui.jsx'
 import { PAGES, ROOT_GROUPS, pageVisible, searchSettings, pageTrail } from './settings-pages.js'
+import NotificationsScreen, { notificationPermission, PERMISSION_LABEL } from './NotificationsScreen.jsx'
 
 /* Settings (v1.3.11). The root is one screen: an account card, eleven rows that each open a page
    (/settings/<page>), and a search over every row. Rare things live one level further down
@@ -66,7 +67,7 @@ let lastQuery = { q: '', key: null }
 export function SettingsRoute() {
   const { page } = useParams()
   const loc = useLocation()
-  const ctx = { user: useStore(s => s.user), mobile: MOBILE }
+  const ctx = { user: useStore(s => s.user), mobile: MOBILE, fb: FIREBASE_MODE }
   if (page && (!PAGES[page] || !pageVisible(PAGES[page].parent || page, ctx))) return <Navigate to="/settings" replace />
   return <Settings key={page || 'root'} page={page || null} find={loc.state?.find || null} via={loc.state?.via || null} />
 }
@@ -86,6 +87,10 @@ export default function Settings({ page = null, find = null, via = null }) {
   const S = useStore(s => s.S)
   const user = useStore(s => s.user)
   const sync = useStore(s => s.sync)
+  // Firebase mode: the store stays in local/guest mode under a live session by
+  // design, so anything here that would call the person a guest asks the session
+  // instead (inert outside Firebase builds).
+  const fbAuth = useFbAuth()
   // Name-and-password sign-in, where the instance offers it (#118).
   const config = useStore(s => s.config)
   const pwOn = passwordOn(config)
@@ -198,12 +203,16 @@ export default function Settings({ page = null, find = null, via = null }) {
 
   // Reads the store at the moment of the tap: the sheet that asks before a sign-out offers it too,
   // and the copy it exports is the one that has not reached the server.
+  // A dismissed share sheet is the user's own answer, so it stays silent; anything else
+  // shareExport throws is a real failure (the Filesystem write before the share, above all),
+  // and a backup that produced nothing has to say so. What counts as a dismissal is
+  // lib/mobile.js's shareDismissed, shared with the sheets' shares.
   const doExport = async () => {
     const json = JSON.stringify(useStore.getState().S, null, 2)
     const name = 'opengym-backup-' + todayISO() + '.json'
     // WKWebView can't download blob URLs — the native build hands the file to the share sheet.
     if (MOBILE) {
-      try { await shareExport(json, name); toast(t('Backup exported')) } catch (e) { /* share sheet dismissed */ }
+      try { await shareExport(json, name); toast(t('Backup exported')) } catch (e) { if (!shareDismissed(e)) toast(t('Something went wrong')) }
       return
     }
     const blob = new Blob([json], { type: 'application/json' })
@@ -223,7 +232,7 @@ export default function Settings({ page = null, find = null, via = null }) {
     const name = 'opengym-backup-' + todayISO() + '.zip'
     if (out.missing) toast(tn('{0} file could not be included', '{0} files could not be included', out.missing))
     if (MOBILE) {
-      try { await shareExportBlob(out.blob, name); if (!out.missing) toast(t('Backup exported')) } catch (e) { /* share sheet dismissed */ }
+      try { await shareExportBlob(out.blob, name); if (!out.missing) toast(t('Backup exported')) } catch (e) { if (!shareDismissed(e)) toast(t('Something went wrong')) }
       return
     }
     const a = document.createElement('a'); a.href = URL.createObjectURL(out.blob); a.download = name; a.click()
@@ -259,13 +268,24 @@ export default function Settings({ page = null, find = null, via = null }) {
     // another device meanwhile, would be deleted from the profile by the replace — said, with the
     // choice to merge those in instead (useStore importConflict / importBackup).
     const conflict = await importConflict(read.state)
+    // Firebase mode, signed in, but the cloud copy is not in view yet (the session's
+    // first load has not landed): the check could not see what a replace would
+    // delete, so the import refuses rather than guesses. A moment later it can.
+    if (conflict?.blocked) {
+      toast(t('Still connecting to your account. Try the import again in a moment.'))
+      return
+    }
     if (conflict) {
       const n = conflict.workouts
       menuSheet({
         title: t('Import backup?'),
-        subtitle: t(n === 1
-          ? 'The server has 1 workout that is not in this backup, logged since it was made or on another device. Replacing deletes it.'
-          : 'The server has {0} workouts that are not in this backup, logged since it was made or on another device. Replacing deletes them.', n),
+        subtitle: t(conflict.fb
+          ? (n === 1
+            ? 'Your account has 1 workout that is not in this backup, logged since it was made or on another device. Replacing deletes it.'
+            : 'Your account has {0} workouts that are not in this backup, logged since it was made or on another device. Replacing deletes them.')
+          : (n === 1
+            ? 'The server has 1 workout that is not in this backup, logged since it was made or on another device. Replacing deletes it.'
+            : 'The server has {0} workouts that are not in this backup, logged since it was made or on another device. Replacing deletes them.'), n),
         items: [
           { icon: 'trash', label: t('Replace anyway'), danger: true, onClick: () => apply(null) },
           { icon: 'merge', label: t('Merge them in'), onClick: () => apply(conflict) },
@@ -313,9 +333,14 @@ export default function Settings({ page = null, find = null, via = null }) {
   })
   // Signed in, the empty state is pushed to the profile like any other change, so the wipe
   // reaches the server and every device that syncs with it — the dialog has to say so.
+  // The wording keys on the mode, not on the store user: in Firebase mode the store user is
+  // always null, but the reset still wipes the synced (Firestore) account, so it reaches every
+  // device — the dialog has to say that, not "on this device".
   const resetEverything = () => confirmSheet({
     title: t('Reset everything?'),
-    message: user
+    message: FIREBASE_MODE
+      ? t('Deletes your plan, workouts, body weight, photos and videos from your synced account and on every device it syncs to. This cannot be undone.')
+      : user
       ? t('Deletes your plan, workouts, body weight, photos and videos from your profile on this server and on every signed-in device. This cannot be undone.')
       : t('Deletes your plan, workouts, body weight, photos and videos on this device. This cannot be undone.'),
     confirmText: t('Delete everything'), danger: true,
@@ -334,6 +359,7 @@ export default function Settings({ page = null, find = null, via = null }) {
     profiles: (S.equipProfiles || []).length > 0, nameLang: EXERCISE_NAME_LANGS.includes(baseLang(lang)),
     pushOK: !MOBILE && pushSupported(), reminderOn: !!S.reminder?.on, nudge: !!S.reminder?.nudge,
     autoBackup: !!S.autoBackup, synced: !!sync, installTip: !MOBILE && !standalone(), androidWeb: IS_ANDROID,
+    fb: FIREBASE_MODE,
   }
   const mode = scheduleModeOf(S)
   const layout = ['list', 'compact', 'focus'].includes(S.workoutView) ? S.workoutView : 'cards'
@@ -551,7 +577,9 @@ export default function Settings({ page = null, find = null, via = null }) {
       </>
     },
 
-    reminders: () => <NotificationsCard S={S} update={update} toast={toast} />,
+    reminders: () => <NotificationsCard S={S} update={update} toast={toast} open={open} />,
+
+    notifications: () => <NotificationsScreen toast={toast} />,
 
     plan: () => <>
       <Section>
@@ -775,7 +803,6 @@ export default function Settings({ page = null, find = null, via = null }) {
           Admin and Disconnect sit in the same block; a browser's account rows follow in their own. */}
       {user && !DEMO && <ServerSyncSection>
         {MOBILE && <>
-          {user.admin && <Row icon="crown" iconTint="var(--indigo)" title={t('Admin dashboard')} accessory="chevron" onClick={() => nav('/admin')} />}
           <AccountIdRow id={user.id} />
           <Row icon="signOut" iconTint="var(--red)" title={t('Disconnect')} danger onClick={disconnect} />
         </>}
@@ -795,7 +822,6 @@ export default function Settings({ page = null, find = null, via = null }) {
           <Row icon="rocket" iconTint="var(--indigo)" title={t('Self-host openGym')} subtitle={t('Passkey sign-in, sync across your devices, your own data.')} accessory="chevron"
             onClick={() => window.open(REPO, '_blank', 'noopener')} />
         </> : user ? <>
-          {user.admin && <Row icon="crown" iconTint="var(--indigo)" title={t('Admin dashboard')} accessory="chevron" onClick={() => nav('/admin')} />}
           {/* The server account's passkey list and device-link code (#95). In the Firebase
               build these never mount: Sign-in methods is the single home for passkeys there,
               and this backend has no /api/account/passkeys here to read. */}
@@ -808,12 +834,16 @@ export default function Settings({ page = null, find = null, via = null }) {
           <Row icon="shield" iconTint="var(--red)" title={t('Sign out everywhere')} subtitle={t('Ends this profile’s sessions on all your devices.')} danger onClick={signOutEverywhere} />
           <AccountIdRow id={user.id} />
         </> : webauthnOK() ? <>
-          <Row icon="plusCircle" iconTint="var(--acc)" title={t('Create passkey profile')} subtitle={t('Keeps your data safe and separate per person.')} accessory="chevron" onClick={registerHere} />
-          <Row icon="fingerprint" iconTint="var(--blue)" title={t('Sign in with passkey')} accessory="chevron" onClick={passkeySignIn} />
+          {/* The passkey and device-link rows call the server build's /api/register, /api/login
+              and /api/device-link endpoints, which a Firebase deployment does not ship — in
+              Firebase mode FirebaseAccount and SignInMethods above are the account UI, so
+              these rows are server mode only, like PasskeysRow and DeviceLinkRow above. */}
+          {!FIREBASE_MODE && <Row icon="plusCircle" iconTint="var(--acc)" title={t('Create passkey profile')} subtitle={t('Keeps your data safe and separate per person.')} accessory="chevron" onClick={registerHere} />}
+          {!FIREBASE_MODE && <Row icon="fingerprint" iconTint="var(--blue)" title={t('Sign in with passkey')} accessory="chevron" onClick={passkeySignIn} />}
           {/* The Login screen offers both of these; a guest who skipped it had no way to either from here. */}
           {pwOn && <Row icon="plusCircle" iconTint="var(--orange)" title={t('Create profile with a password')} accessory="chevron" onClick={openPasswordRegister} />}
           {pwOn && <Row icon="key" iconTint="var(--orange)" title={t('Sign in with password')} accessory="chevron" onClick={() => openPasswordSignIn()} />}
-          <Row icon="qr" iconTint="var(--blue)" title={t('Use a code from your other device')} accessory="chevron" onClick={openDeviceLinkRedeem} />
+          {!FIREBASE_MODE && <Row icon="qr" iconTint="var(--blue)" title={t('Use a code from your other device')} accessory="chevron" onClick={openDeviceLinkRedeem} />}
           <KeptChangesRows />
         </> : pwOn ? <>
           {/* No passkeys in this browser (plain http on a LAN address, say): a password is the way in. */}
@@ -827,7 +857,7 @@ export default function Settings({ page = null, find = null, via = null }) {
       </Section>}
       {/* The connection banner already says this to a guest; the line is for when it is switched
           off, or its × hid it (#454). */}
-      {!user && !DEMO && !MOBILE && !(showsConnection(S) && showsLocalLine(S)) && <p className="sect-f" style={{ marginTop: -18, marginBottom: 22 }}>{t('Guest mode: your data lives only in this browser.')}</p>}
+      {!user && !fbAuth.user && !DEMO && !MOBILE && !(showsConnection(S) && showsLocalLine(S)) && <p className="sect-f" style={{ marginTop: -18, marginBottom: 22 }}>{t('Guest mode: your data lives only in this browser.')}</p>}
     </>,
   }
 
@@ -860,15 +890,21 @@ function SettingsRoot({ ctx, preview, open, user, sync, home, go }) {
   const [q, setQ] = useState(() => (key && lastQuery.key === key ? lastQuery.q : ''))
   const set = v => { lastQuery = { q: v, key }; setQ(v) }
   const hits = q.trim() ? searchSettings(q, ctx) : null
+  // In Firebase mode the store user stays null under a live session (the session
+  // carries the account, not the store), so the card names the session the same
+  // way the Cloud sync card does, and only a truly session-less copy is a guest.
+  const fbAuth = useFbAuth()
+  const fbLabel = sessionLabel(fbAuth.user)
   // The account card: who this is, and the one line that matters about it.
   const acct = DEMO ? { title: t('Demo'), sub: t('Example data, only in this browser.') }
     : user ? {
       title: user.name || t('Account'),
       sub: sync && sync.status && sync.status !== 'ok' ? t('Sync needs a look') : MOBILE ? t('Synced with your server') : t('Account, devices and sync'),
     }
+    : fbLabel ? { title: fbLabel, sub: t('Account, devices and sync') }
     : MOBILE ? { title: t('This phone'), sub: t('All data stays on this phone') }
     : { title: t('Guest'), sub: t('Your data lives on this device. Sign in to sync.') }
-  const initial = user && !DEMO ? String(user.name || '?').trim().charAt(0).toUpperCase() : null
+  const initial = (user || fbLabel) && !DEMO ? String((user && user.name) || fbLabel || '?').trim().charAt(0).toUpperCase() : null
   return <div className="narrow">
     <div className="sp-nav">
       <button className="sp-back" onClick={home} aria-label={t('Home')}><Icon name="chevronLeft" /><span>{t('Home')}</span></button>
@@ -971,9 +1007,9 @@ function effortHelpSheet() {
   </>)
 }
 
-function NotificationsCard({ S, update, toast }) {
+function NotificationsCard({ S, update, toast, open }) {
   if (MOBILE) return <MobileReminderCard S={S} update={update} toast={toast} />
-  return <PushCard S={S} update={update} toast={toast} />
+  return <PushCard S={S} update={update} toast={toast} open={open} />
 }
 
 // Mobile build: the reminder is a native local notification scheduled on planned weekdays —
@@ -1026,7 +1062,14 @@ const nudgeNote = S => S.reminder?.nudge
   ? ' ' + t('One nudge in the evening of a planned day with nothing logged, between 20:00 and 21:30. After 3 missed days in a row it goes quiet until your next workout.')
   : ''
 
-function PushCard({ S, update, toast }) {
+// In the Firebase build the Reminders page's web card is a doorway: one row
+// that names the permission state as it stands and opens the dedicated
+// Notifications screen (views/NotificationsScreen.jsx), where permission is
+// asked for, the switch and the test live. The other builds keep their
+// switch here. What stays on this page in every build is the workout-day
+// reminder schedule, which rides on the subscription once notifications
+// are on (server build) — it is a schedule, not the permission itself.
+function PushCard({ S, update, toast, open }) {
   const [on, setOn] = useState(false)
   const [busy, setBusy] = useState(false)
   const supported = pushSupported()
@@ -1035,12 +1078,13 @@ function PushCard({ S, update, toast }) {
   // (lib/rest-notify.js) and never touches the /api push path. The sync mode
   // (Firebase build) is the fb branch: the same local layer, plus, when this
   // browser can subscribe, a real Web Push booked with this project's own
-  // /api/push/* functions. The local layer stays as the fallback whenever
-  // the push half is unavailable (not installed, not signed in, the deployer
-  // never configured it, subscription refused).
+  // /api/push/* functions — and its own Notifications screen for the
+  // permission itself (the doorway row below). The local layer stays as the
+  // fallback whenever the push half is unavailable (not installed, not
+  // signed in, the deployer never configured it, subscription refused).
   const user = useStore(s => s.user)
-  const local = !user
   const fb = firebaseEnabled
+  const local = !user && !fb
 
   // "On" means the server holds this browser's subscription, not merely that the browser has
   // one: a row the instance dropped (dead send, rebuilt db.json) left the switch on with nothing
@@ -1112,35 +1156,43 @@ function PushCard({ S, update, toast }) {
       <Row icon="bellSlash" iconTint="var(--grey)" title={t('Not supported in this browser.')} />
     </Section>
   )
+  const perm = notificationPermission()
+  const stateLabel = on ? t('On') : perm !== 'unsupported' ? t(PERMISSION_LABEL[perm] || 'Not asked yet') : null
 
   return <>
     <Section
       title={t('Notifications')}
-      footer={on && !local && S.reminder?.on
+      footer={on && !local && !fb && S.reminder?.on
         ? t("Only sent on days you have a routine planned and haven't logged a workout yet.") +
           (S.reminder?.tz ? ' ' + t('Timezone: {0} (auto-detected, updates if you travel).', S.reminder.tz) : '') +
           nudgeNote(S)
         : null}
     >
-      <Row icon="bell" iconTint="var(--red)" title={local ? t('Notifications') : t('Push notifications')} subtitle={local ? undefined : t('Rest-timer alerts, sent as notifications.')}>
-        <Switch checked={on} disabled={busy} onChange={toggle} />
-      </Row>
-      {on && !local && (
+      {!local ? (
+        <Row icon="bell" iconTint="var(--red)" title={fb ? t('Notifications') : t('Push notifications')}
+          subtitle={t('Rest-timer alerts, sent as notifications.')} value={stateLabel}
+          accessory="chevron" onClick={() => open('notifications')} />
+      ) : (
+        <Row icon="bell" iconTint="var(--red)" title={t('Notifications')}>
+          <Switch checked={on} disabled={busy} onChange={toggle} />
+        </Row>
+      )}
+      {on && !local && !fb && (
         <Row icon="calendar" iconTint="var(--orange)" title={t('Workout day reminder')}>
           <Switch checked={!!S.reminder?.on} onChange={() => update(s => { s.reminder = { ...(s.reminder || DEF.reminder), on: !s.reminder?.on, tz: localTZ() } })} />
         </Row>
       )}
-      {on && !local && S.reminder?.on && (
+      {on && !local && !fb && S.reminder?.on && (
         <Row icon="clock" iconTint="var(--purple)" title={t('Reminder time')}>
           <input type="time" className="timef" value={S.reminder?.time || DEF.reminder.time}
             onChange={e => update(s => { s.reminder = { ...(s.reminder || DEF.reminder), time: e.target.value, tz: localTZ() } })} />
         </Row>
       )}
-      {on && !local && S.reminder?.on && (
+      {on && !local && !fb && S.reminder?.on && (
         <NudgeRows S={S} setReminder={patch => update(s => { s.reminder = { ...(s.reminder || DEF.reminder), ...patch, tz: localTZ() } })} />
       )}
     </Section>
-    {on && <div style={{ marginTop: -12, marginBottom: 22 }}><Button size="sm" icon="bell" onClick={test}>{t('Send test notification')}</Button></div>}
+    {on && local && <div style={{ marginTop: -12, marginBottom: 22 }}><Button size="sm" icon="bell" onClick={test}>{t('Send test notification')}</Button></div>}
   </>
 }
 

@@ -18,7 +18,13 @@
 //             this device's own push (tracked by per-doc hashes)
 //   local   → store subscription: a change is debounced (~800 ms) and only the docs whose
 //             hash moved are written; docs the cloud has that the local state no longer
-//             has are deleted. `active` (a workout in progress) is never synced.
+//             has are deleted. `active` (a workout in progress) is never part of that
+//             merged state — it is backed up in a device-scoped side doc instead
+//             (users/{uid}/activeBackup/{deviceId}, lib/firestore-model.js): written by
+//             the same debounced push, cleared by it when the workout ends, restored as
+//             the live session on a fresh start only when it is provably this device's,
+//             and otherwise only offered through the store's resume affordance
+//             (offerActiveBackup) — never auto-started on another device.
 //
 // Passkeys
 // --------
@@ -29,12 +35,31 @@
 // Google sign-in (fbGoogleLogin) needs none of this machinery: it is a native Firebase
 // Auth provider, and its sessions enter through the same onAuthStateChanged door.
 import { firebaseConfig } from './firebase-config.js'
-import { splitState, joinDocs, splitHashes, docIdFor, keyForDocId, entryHash } from './firestore-model.js'
-import { mergeStates } from './sync-merge.js'
+import { splitState, joinDocs, splitHashes, docIdFor, keyForDocId, entryHash, ACTIVE_BACKUP_COLL, activeBackupDoc, activeBackupHash, resolveActiveBackup } from './firestore-model.js'
+import { mergeStates, inUnitOf } from './sync-merge.js'
+import { deviceId } from './push.js'
 import { linkRedirectOutcome, LINK_NOT_COMPLETED_CODE, LINK_NOT_COMPLETED_TEXT } from './signin-methods.js'
 
 const USERNAME_KEY = 'gym_fb_username'
 const PUSH_DEBOUNCE_MS = 800
+const PUSH_RETRY_MS = 30000 // the one backoff retry for an owed push (see runPush in attach)
+
+// The saved passkey username is cached per account, never device-global: the key carries
+// the uid, so a name cached for one account can never be applied to a different account
+// that later signs in on this device (a Google session after a passkey sign-out was
+// announced under the previous person's name while the key was global). The legacy
+// unscoped key is deliberately NOT migrated: whoever signs in next could be a different
+// person, and migrating it to their uid would recreate the leak.
+const usernameKeyFor = uid => `${USERNAME_KEY}:${uid}`
+
+function cachedUsername(uid) {
+  if (!uid) return ''
+  try { return localStorage.getItem(usernameKeyFor(uid)) || '' } catch { return '' }
+}
+function cacheUsername(uid, name) {
+  if (!uid || !name) return
+  try { localStorage.setItem(usernameKeyFor(uid), name) } catch { /* storage unavailable: the name is a nicety */ }
+}
 
 // ---- tiny auth-state pub/sub for the UI (components/FirebaseAccount.jsx, views/Login.jsx)
 let fbUser = null // { uid, username, email, displayName, provider, providers } | null:
@@ -43,6 +68,7 @@ let fbUser = null // { uid, username, email, displayName, provider, providers } 
 // is every provider id on the account (Settings → Sign-in methods reads it).
 let fbReady = false
 const authListeners = new Set()
+const publishAuth = () => { for (const fn of [...authListeners]) fn({ user: fbUser, ready: fbReady }) }
 export function onFbAuthChange(fn) {
   authListeners.add(fn)
   fn({ user: fbUser, ready: fbReady })
@@ -51,15 +77,24 @@ export function onFbAuthChange(fn) {
 function setFbUser(u) {
   fbUser = u
   fbReady = true
-  for (const fn of [...authListeners]) fn({ user: fbUser, ready: fbReady })
+  publishAuth()
 }
 export const currentFbUser = () => fbUser
+
+/** The cloud copy as the live session currently holds it (attach's assembled
+ *  state), for the backup-import check (store/useStore.js importConflict): null
+ *  until the current session's initial load has landed, so a caller that cannot
+ *  see the cloud yet never mistakes that for an empty cloud. */
+export function fbCloudState() {
+  if (!session || !session.ready || !fbUser || session.uid !== fbUser.uid) return null
+  return { uid: session.uid, state: session.remote }
+}
 
 function describeUser(user) {
   if (!user) return null
   return {
     uid: user.uid,
-    username: localStorage.getItem(USERNAME_KEY) || '',
+    username: cachedUsername(user.uid),
     email: user.email || '',
     displayName: user.displayName || '',
     provider: (user.providerData && user.providerData[0] && user.providerData[0].providerId) || '',
@@ -125,8 +160,12 @@ export async function fbRegister(username) {
   const { options, challengeId } = await postJSON('/api/passkey/register-options', { username: name }, idToken)
   const response = await startRegistration({ optionsJSON: options })
   const out = await postJSON('/api/passkey/register-verify', { username: name, challengeId, response }, idToken)
-  localStorage.setItem(USERNAME_KEY, out.username || name)
-  await signInWithToken(out.token)
+  const user = await signInWithToken(out.token)
+  // Cache only once the uid is known (the verify response and the signed-in user agree
+  // on it), and re-publish: the auth-state listener fired during sign-in, before the
+  // name was cached, so without this the session would announce itself nameless.
+  cacheUsername(user?.uid || out.uid, out.username || name)
+  refreshFbUser()
   return out
 }
 
@@ -139,8 +178,9 @@ export async function fbLogin(username) {
   const { options, challengeId } = await postJSON('/api/passkey/login-options', { username: name || undefined })
   const response = await startAuthentication({ optionsJSON: options })
   const out = await postJSON('/api/passkey/login-verify', { challengeId, response })
-  if (out.username) localStorage.setItem(USERNAME_KEY, out.username)
-  await signInWithToken(out.token)
+  const user = await signInWithToken(out.token)
+  if (out.username) cacheUsername(user?.uid || out.uid, out.username)
+  refreshFbUser()
   return out
 }
 
@@ -345,7 +385,7 @@ export async function fbAddPasskeyLinked(username) {
   const { options, challengeId } = await postJSON('/api/passkey/link-options', { username: name || undefined }, token)
   const response = await startRegistration({ optionsJSON: options })
   const out = await postJSON('/api/passkey/link-verify', { challengeId, response }, token)
-  if (out.username) localStorage.setItem(USERNAME_KEY, out.username)
+  if (out.username) cacheUsername(auth.currentUser?.uid, out.username)
   return out
 }
 
@@ -362,7 +402,7 @@ export async function fbRemovePasskey(credentialId) {
 export async function fbAddPasskey() {
   await ensureFirebase()
   if (!auth.currentUser) throw new Error('Sign in first')
-  const name = localStorage.getItem(USERNAME_KEY) || ''
+  const name = cachedUsername(auth.currentUser?.uid)
   if (!name) throw new Error('No username saved on this device')
   return fbRegister(name) // register-options accepts it: the bearer token proves the account
 }
@@ -386,6 +426,7 @@ export async function fbIdToken() {
 export function startFirestoreSync(useStore) {
   if (started) return
   started = true
+  syncStore = useStore
   ensureFirebase().then(() => {
     const { onAuthStateChanged } = authModCache
     // A Google redirect (sign-in or account link) lands back on this page; its result
@@ -462,15 +503,47 @@ export function startFirestoreSync(useStore) {
 let authModCache = null
 
 let session = null // per-sign-in sync session, see attach()
+let syncStore = null // the store startFirestoreSync was given, for detach() to clear an offer
+let wakeAttachInFlight = false // a wake-triggered re-attach is already running (see attach)
 function detach() {
+  // An offered foreign backup belongs to the account that was signed in: it goes with
+  // the session, so a different account signing in here is never handed it.
+  try { syncStore?.getState().offerActiveBackup?.(null) } catch { /* a store without the offer seam */ }
   if (!session) return
-  for (const off of session.unsubs) { try { off() } catch { /* already gone */ } }
-  if (session.pushTm) clearTimeout(session.pushTm)
-  if (session.storeOff) session.storeOff()
-  session = null
+  const sess = session
+  // A push that was scheduled (debounce still pending) or is owed (an earlier attempt
+  // failed) must not be discarded with the timer: fire one immediate flush attempt with
+  // the session's own push machinery BEFORE teardown. Fire-and-forget — sign-out never
+  // waits on the network. push()'s entry guard (session !== sess) still holds at this
+  // moment, so the flush runs as this session; it installs nothing, and once teardown
+  // below has run, no NEW push can start for this session. A session that never became
+  // ready (initial load failed) has nothing safely flushable and is skipped.
+  if (sess.ready && (sess.pushTm || sess.pushOwed) && typeof sess.flushPush === 'function') {
+    try { void sess.flushPush() } catch { /* fire-and-forget: a failed flush is a lost retry, not a blocked sign-out */ }
+  }
+  for (const off of sess.unsubs) { try { off() } catch { /* already gone */ } }
+  if (sess.pushTm) clearTimeout(sess.pushTm)
+  if (sess.backoffTm) clearTimeout(sess.backoffTm)
+  if (sess.wakeOff) { try { sess.wakeOff() } catch { /* already gone */ } }
+  if (sess.storeOff) sess.storeOff()
+  if (session === sess) session = null
 }
 
+/** attach() entry: a failure during the initial load must not leave the session
+ *  silently dead. The half-built session stays current, marked attachFailed, with its
+ *  wake triggers (installed in attachSession before the load runs) armed, so the next
+ *  'online' / return-to-visible event re-runs attach for this uid. The error still
+ *  propagates to the caller's console.warn. */
 async function attach(useStore, uid) {
+  try {
+    await attachSession(useStore, uid)
+  } catch (e) {
+    if (session && session.uid === uid) session.attachFailed = true
+    throw e
+  }
+}
+
+async function attachSession(useStore, uid) {
   detach()
   const S = () => useStore.getState().S
   const userRef = fs.doc(db, 'users', uid)
@@ -481,7 +554,32 @@ async function attach(useStore, uid) {
     ready: false, // initial load done, pushes/listeners only count from here
     known: null, // splitHashes of what the cloud is believed to hold right now
     remote: null, // latest assembled cloud state (joinDocs form), for echo checks
+    backupHash: null, // activeBackupHash of this device's backup doc as the cloud is believed to hold it
+    pushOwed: false, // a local change has not been proven pushed (debounce pending or a push failed)
+    attachFailed: false, // the initial load threw — wake triggers re-run attach (set by attach())
+    snapshotFailed: false, // a snapshot listener errored — wake triggers re-check (re-attach)
+    backoffTm: null, // the ONE scheduled backoff retry for an owed push
+    backoffUsed: false, // that backoff has already fired for the current owed push
+    wakeOff: null, // removes this session's online/visibility listeners (detach)
+    flushPush: null, // one immediate push attempt, for detach() to flush a pending push
   }
+
+  // ---- active backup: this device's identity, and the side docs (firestore-model.js)
+  // The id is the one lib/push.js already persists for this browser (`gym_device`): a
+  // backup is provably this device's exactly while that id survives here. No id (storage
+  // blocked) means no backup is written and none is ever auto-restored.
+  const ownId = deviceId() || null
+  const backupRef = id => fs.doc(collRef(ACTIVE_BACKUP_COLL), docIdFor(id))
+  const readBackups = async () => {
+    const snap = await fs.getDocs(collRef(ACTIVE_BACKUP_COLL))
+    const docs = []
+    snap.forEach(d => docs.push(d.data()))
+    return docs
+  }
+  // A backed-up session in the unit of the state it joins, the way the store carries a
+  // session across a merge (carryActive in store/useStore.js). A backup with no unit of
+  // its own is taken to already be in that unit.
+  const convertBackup = (doc, to) => inUnitOf({ unit: doc?.unit || to?.unit || 'kg', active: doc.active }, to || {}).active
 
   const readAll = async () => {
     const [metaSnap, ...snaps] = await Promise.all([
@@ -499,34 +597,139 @@ async function attach(useStore, uid) {
   }
 
   // Write the diff between the cloud's believed state (sess.known) and `state`.
+  // Firestore rejects a write batch over 500 operations whole, so the diff is queued
+  // first and committed in chunks of 400: a first upload of a large local history
+  // (hundreds of workout docs at once) can actually land. `sess.known` only advances
+  // once every chunk has committed; a chunk that fails leaves it stale, so the next
+  // push simply re-queues the rest (re-writing a doc that already landed is a no-op
+  // in effect — same content, same hash).
+  const PUSH_CHUNK = 400
   const push = async state => {
     if (!sess.ready || session !== sess) return
     const split = splitState(state)
     const hashes = splitHashes(split)
-    const batch = fs.writeBatch(db)
-    let ops = 0
+    const ops = []
     if (hashes.meta !== sess.known.meta) {
-      batch.set(userRef, { ...split.meta, _fbUpdatedAt: fs.serverTimestamp() }); ops++
+      ops.push({ ref: userRef, v: { ...split.meta, _fbUpdatedAt: fs.serverTimestamp() } })
     }
     for (const [coll, m] of Object.entries(split.lists)) {
       const knownMap = sess.known.lists[coll] || new Map()
       for (const [k, v] of m) {
-        if (knownMap.get(k) !== entryHash(v)) { batch.set(fs.doc(collRef(coll), docIdFor(k)), v); ops++ }
+        if (knownMap.get(k) !== entryHash(v)) { ops.push({ ref: fs.doc(collRef(coll), docIdFor(k)), v }) }
       }
       for (const k of knownMap.keys()) {
-        if (!m.has(k)) { batch.delete(fs.doc(collRef(coll), docIdFor(k))); ops++ }
+        if (!m.has(k)) { ops.push({ ref: fs.doc(collRef(coll), docIdFor(k)), del: true }) }
       }
     }
-    if (!ops) { sess.known = hashes; return }
-    await batch.commit()
+    // The running workout's backup rides the same push: this device's doc is written
+    // when the session changed, and deleted when there is no session — finishing or
+    // discarding a workout (both end with `active` null) clears its backup in the same
+    // push that syncs the result, so it cannot resurrect on a later fresh start.
+    let backupHash = sess.backupHash
+    if (ownId) {
+      const doc = activeBackupDoc(state, ownId)
+      const h = activeBackupHash(doc)
+      if (h !== sess.backupHash) {
+        if (doc) ops.push({ ref: backupRef(ownId), v: doc })
+        else ops.push({ ref: backupRef(ownId), del: true })
+      }
+      backupHash = h
+    }
+    if (!ops.length) { sess.known = hashes; sess.backupHash = backupHash; return }
+    for (let i = 0; i < ops.length; i += PUSH_CHUNK) {
+      const batch = fs.writeBatch(db)
+      for (const op of ops.slice(i, i + PUSH_CHUNK)) {
+        if (op.del) batch.delete(op.ref); else batch.set(op.ref, op.v)
+      }
+      await batch.commit()
+    }
     sess.known = hashes
+    sess.backupHash = backupHash
+  }
+
+  // ---- owed-push retry: a failed push is remembered, never silently dropped
+  // A push failure used to be console.warn only: sync stayed dead until the user
+  // happened to edit again. Now a failure marks the push owed, and it is re-attempted
+  // (a) once on a backoff timer (~30 s), and (b) whenever the window reports 'online'
+  // or the document returns to visible. No interval, no retry when nothing is owed:
+  // the backoff is one per owed episode (backoffUsed), and the wake triggers below
+  // check pushOwed first. A success clears the debt and any pending backoff.
+  const schedulePushBackoff = () => {
+    if (sess.backoffTm || sess.backoffUsed) return
+    sess.backoffTm = setTimeout(() => {
+      sess.backoffTm = null
+      sess.backoffUsed = true
+      if (session !== sess || !sess.pushOwed) return
+      void runPush()
+    }, PUSH_RETRY_MS)
+  }
+  const runPush = async () => {
+    if (!sess.ready || session !== sess) return
+    try {
+      await push(S())
+      // A newer edit may have landed while this push was in flight: it has its own
+      // debounce timer pending, and its debt is that timer's to clear.
+      if (!sess.pushTm) {
+        sess.pushOwed = false
+        sess.backoffUsed = false
+        if (sess.backoffTm) { clearTimeout(sess.backoffTm); sess.backoffTm = null }
+      }
+    } catch (e) {
+      console.warn('[fb-sync] push failed', e)
+      if (session !== sess) return // detached mid-flight: the debt died with the session
+      sess.pushOwed = true
+      schedulePushBackoff()
+    }
+  }
+  // detach()'s sign-out flush: the raw push, once, with no retry bookkeeping — the
+  // session is going away, so an owed-mark or a backoff would have nothing to serve.
+  sess.flushPush = () => push(S()).catch(e => console.warn('[fb-sync] push failed', e))
+
+  // ---- wake triggers: 'online' and return-to-visible re-check a hurt session
+  // Installed BEFORE the initial load, so a load that throws still leaves them armed
+  // on the half-built session (attach() marks it attachFailed). Removed by detach(),
+  // so a signed-out or replaced session is never resurrected by an event.
+  const onWake = () => {
+    if (session !== sess) return
+    if (sess.attachFailed || sess.snapshotFailed) {
+      // The initial load never finished, or a snapshot listener died: the only sound
+      // re-check is a fresh attach for the same uid (it detaches this session first).
+      if (wakeAttachInFlight || !syncStore) return
+      wakeAttachInFlight = true
+      attach(syncStore, sess.uid)
+        .catch(e => console.warn('[fb-sync] attach failed', e))
+        .finally(() => { wakeAttachInFlight = false })
+      return
+    }
+    if (sess.pushOwed) void runPush()
+  }
+  const onVisible = () => {
+    if (typeof document !== 'undefined' && document.visibilityState && document.visibilityState !== 'visible') return
+    onWake()
+  }
+  if (typeof globalThis.addEventListener === 'function') globalThis.addEventListener('online', onWake)
+  if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') document.addEventListener('visibilitychange', onVisible)
+  sess.wakeOff = () => {
+    if (typeof globalThis.removeEventListener === 'function') globalThis.removeEventListener('online', onWake)
+    if (typeof document !== 'undefined' && typeof document.removeEventListener === 'function') document.removeEventListener('visibilitychange', onVisible)
   }
 
   // ---- initial load: upload-on-first-sign-in, else merge cloud into local
   const { exists, split, joined } = await readAll()
   sess.remote = joined
+  // The account's active backups, read with the rest of the initial load: what this
+  // fresh start may do with them is resolveActiveBackup's call (firestore-model.js) —
+  // provably this device's comes back live, any other is only offered. A local session
+  // already running (the saved copy survived) settles it: nothing is restored or offered.
+  const backupDocs = await readBackups().catch(() => [])
+  sess.backupHash = ownId ? activeBackupHash(backupDocs.find(d => d?.deviceId === ownId) || null) : null
+  const backupDecision = resolveActiveBackup(backupDocs, { deviceId: ownId, localActive: S().active || null })
   if (!exists && Object.values(split.lists).every(m => m.size === 0)) {
     sess.known = { meta: null, lists: { workouts: new Map(), routines: new Map(), exercises: new Map(), bodyweight: new Map(), measurements: new Map() } }
+    if (backupDecision.restore) {
+      const cur = S()
+      useStore.getState().replaceState({ ...cur, active: convertBackup(backupDecision.restore, cur) }, false)
+    }
     sess.ready = true
     await push(S())
   } else {
@@ -534,16 +737,26 @@ async function attach(useStore, uid) {
     const local = S()
     const merged = mergeStates(joined, local)
     merged.active = local.active // a workout in progress is this device's alone
+    if (backupDecision.restore) merged.active = convertBackup(backupDecision.restore, merged)
     if (entryHash(merged) !== entryHash(local)) useStore.getState().replaceState(merged, false)
     sess.ready = true
     await push(useStore.getState().S)
   }
+  useStore.getState().offerActiveBackup?.(backupDecision.offer)
 
   // ---- live: snapshots from other devices merge in; our own pushes echo back identical
   const onSnap = async () => {
     if (!sess.ready || session !== sess) return
     const fresh = await readAll().catch(() => null)
     if (!fresh || session !== sess) return
+    // A backup can move on its own (another device starts or finishes a workout): the
+    // offer follows it even when the merged state below turns out unchanged. A backup
+    // is never restored live from a snapshot — that is the initial load's call only.
+    const docs = await readBackups().catch(() => null)
+    if (docs && session === sess) {
+      const decision = resolveActiveBackup(docs, { deviceId: ownId, localActive: S().active || null })
+      useStore.getState().offerActiveBackup?.(decision.offer)
+    }
     if (entryHash(fresh.joined) === entryHash(sess.remote)) return // echo / no-op
     sess.remote = fresh.joined
     sess.known = splitHashes(fresh.split)
@@ -551,17 +764,27 @@ async function attach(useStore, uid) {
     const merged = mergeStates(fresh.joined, local)
     merged.active = local.active
     if (entryHash(merged) !== entryHash(local)) useStore.getState().replaceState(merged, false)
-    await push(useStore.getState().S) // converge: local-only extras go up, tombstoned docs go away
+    await runPush() // converge: local-only extras go up, tombstoned docs go away
   }
-  sess.unsubs.push(fs.onSnapshot(userRef, onSnap, () => {}))
+  // A dead snapshot listener used to fail in silence (empty error callbacks): the
+  // failure is at least logged, and the session is marked so the wake triggers
+  // re-check it (re-attach) when the network or visibility returns. No status UI
+  // here — that surface is specified separately.
+  const onSnapError = e => {
+    console.warn('[fb-sync] snapshot failed', e)
+    sess.snapshotFailed = true
+  }
+  sess.unsubs.push(fs.onSnapshot(userRef, onSnap, onSnapError))
   for (const c of ['workouts', 'routines', 'exercises', 'bodyweight', 'measurements']) {
-    sess.unsubs.push(fs.onSnapshot(collRef(c), onSnap, () => {}))
+    sess.unsubs.push(fs.onSnapshot(collRef(c), onSnap, onSnapError))
   }
+  sess.unsubs.push(fs.onSnapshot(collRef(ACTIVE_BACKUP_COLL), onSnap, onSnapError))
 
   // ---- local changes go up, debounced, doc-diffed (in push)
   sess.storeOff = useStore.subscribe(() => {
     if (!sess.ready || session !== sess) return
+    sess.pushOwed = true // owed from this moment until a push is proven to have landed
     clearTimeout(sess.pushTm)
-    sess.pushTm = setTimeout(() => { push(S()).catch(e => console.warn('[fb-sync] push failed', e)) }, PUSH_DEBOUNCE_MS)
+    sess.pushTm = setTimeout(() => { sess.pushTm = null; void runPush() }, PUSH_DEBOUNCE_MS)
   })
 }

@@ -2,9 +2,9 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import { useUI } from '../store/useUI.js'
 import { t } from '../lib/i18n.js'
 import { dateLocale } from '../lib/i18n-core.js'
-import { deriveSignInMethods, canRemovePasskey, canUnlinkGoogle, googleLinkErrorText } from '../lib/signin-methods.js'
+import { deriveSignInMethods, canRemovePasskey, canUnlinkGoogle } from '../lib/signin-methods.js'
 import { confirmSheet } from '../sheets.jsx'
-import { useFb } from './FirebaseAccount.jsx'
+import { useFb, fbErrorMessage } from './FirebaseAccount.jsx'
 import { Button } from './ui.jsx'
 
 // Settings → Sign-in methods (Firebase mode): the one place an account manages how it
@@ -29,13 +29,6 @@ const when = ts => {
 
 const rowStyle = { display: 'flex', alignItems: 'center', gap: 12, padding: '10px 0' }
 
-// What the person is told when a Google link fails: the plain sentence for a
-// code people can act on (lib/signin-methods.js), else null and the caller
-// falls back to the error's own message.
-const linkErrText = e => {
-  const friendly = e?.code ? googleLinkErrorText(e.code) : null
-  return friendly ? t(friendly) : null
-}
 
 export default function SignInMethods() {
   const toast = useUI(s => s.toast)
@@ -75,7 +68,7 @@ export default function SignInMethods() {
       try { out = await mod.fbLinkOutcome() } catch (e) {
         // Collecting the outcome is part of the link: its failure is shown in
         // the card like any other link failure, never swallowed.
-        if (!cancelled) setLinkError(linkErrText(e) || e?.message || t('Something went wrong'))
+        if (!cancelled) setLinkError(fbErrorMessage(e) || e?.message || t('Something went wrong'))
         return
       }
       if (cancelled) return
@@ -90,7 +83,7 @@ export default function SignInMethods() {
       if (cancelled) return
       if (fresh && deriveSignInMethods(fresh).googleLinked) { setLinkError(''); toast(t('Google linked')); return }
       if (out.error) {
-        const text = linkErrText(out) || out.message || t('Something went wrong')
+        const text = fbErrorMessage(out) || out.message || t('Something went wrong')
         setLinkError(text)
         toast(text)
       } else { setLinkError(''); toast(t('Google linked')) }
@@ -111,7 +104,7 @@ export default function SignInMethods() {
       load()
     } catch (e) {
       if (e?.name === 'NotAllowedError' || e?.name === 'AbortError') return
-      const text = linkErrText(e) || e?.message || t('Something went wrong')
+      const text = fbErrorMessage(e) || e?.message || t('Something went wrong')
       if (onError) onError(text)
       toast(text)
     } finally { setBusy(false) }

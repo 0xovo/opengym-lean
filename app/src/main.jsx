@@ -6,6 +6,7 @@ import { useStore } from './store/useStore.js'
 import { startMediaSync } from './lib/media-sync.js'
 import { firebaseEnabled } from './lib/firebase-config.js'
 import { startNativeKeyboard } from './lib/native-keyboard.js'
+import { startSwUpdate } from './lib/sw-update.js'
 import './index.css'
 
 // App.jsx restores per-route scroll itself; the browser's own attempt races it.
@@ -31,7 +32,10 @@ startNativeKeyboard()
 
 // Not in the mobile build: the native shell already serves everything from disk.
 if (!MOBILE && 'serviceWorker' in navigator && location.protocol === 'https:') {
-  navigator.serviceWorker.register('sw.js').catch(() => {})
+  // Update delivery (lib/sw-update.js): check for a new build at startup and on
+  // every return to the app, and reload once when a new worker takes control —
+  // never mid-workout (S.active set), so a session is never yanked away.
+  startSwUpdate({ isReloadSafe: () => !useStore.getState().S?.active })
   // The plan's exercise media, kept by the worker for a workout opened without a network (#281).
   // It only fetches ahead while the page runs as the installed app; a tab keeps what it has shown.
   import('./lib/media-prefetch.js').then(m => m.startMediaPrefetch(useStore)).catch(() => {})

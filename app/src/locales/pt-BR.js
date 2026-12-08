@@ -1155,6 +1155,19 @@ export const PT_BR_OVERRIDES = {
   'Client config': 'Configuração do cliente',
   'No tokens yet. Create one to connect an agent.': 'Nenhum token ainda. Crie um para conectar um agente.',
   'Never used': 'Nunca usado',
+  'Turn on notifications': 'Ativar notificações',
+  'Turn off notifications': 'Desativar notificações',
+  'Permission': 'Permissão',
+  'Allowed': 'Permitido',
+  'Blocked': 'Bloqueado',
+  'Not asked yet': 'Ainda não perguntado',
+  'Notifications are blocked. Turn them on again in your browser or system settings.': 'As notificações estão bloqueadas. Ative-as novamente nas configurações do seu navegador ou do sistema.',
+  'Your browser will ask when you turn notifications on.': 'Seu navegador vai perguntar quando você ativar as notificações.',
+  'This browser cannot show notifications, so rest alerts are not available here.': 'Este navegador não consegue mostrar notificações, então os alertas de descanso não estão disponíveis aqui.',
+  'Turn on notifications first, then try the test again.': 'Ative primeiro as notificações e tente o teste de novo.',
+  'Rest alerts will show as notifications on this device.': 'Os alertas de descanso vão aparecer como notificações neste dispositivo.',
+  'A rest alert shows on this device when a rest ends. A push is also booked for when the app is closed, when the server side is set up.': 'Um alerta de descanso aparece neste dispositivo quando um descanso termina. Um push também é reservado para quando o app estiver fechado, se o lado do servidor estiver configurado.',
+  'A rest alert shows while the app is open or still running. If a rest ends while you are away, the alert shows when you come back.': 'Um alerta de descanso aparece enquanto o app está aberto ou ainda em execução. Se um descanso terminar enquanto você estiver fora, o alerta aparece quando você voltar.',
 }
 
 export default { ...pt, ...PT_BR_OVERRIDES }

@@ -1,6 +1,8 @@
 import { useEffect, useState } from 'react'
 import { useUI } from '../store/useUI.js'
 import { t } from '../lib/i18n.js'
+import { FIREBASE_MODE } from '../lib/firebase-config.js'
+import { googleLinkErrorText } from '../lib/signin-methods.js'
 import { Button } from './ui.jsx'
 
 // Firebase mode (Phase 2): passkey sign-in + Firestore sync controls. The sync engine and
@@ -22,7 +24,36 @@ export function useFb() {
 // How a signed-in session names itself: the passkey account name when this device has
 // one, otherwise what the provider itself reports — a Google session's email first,
 // then its display name.
-const sessionLabel = user => (user && (user.username || user.email || user.displayName)) || null
+export const sessionLabel = user => (user && (user.username || user.email || user.displayName)) || null
+
+/** The Firebase auth state alone, for surfaces that only need to know whether a
+ *  session exists and what it is called (the connection banner, the Settings
+ *  account card): unlike useFb it subscribes ONLY in a Firebase-mode build, so a
+ *  local or demo build never even loads the sync module for it. */
+export function useFbAuth() {
+  const [auth, setAuth] = useState({ user: null, ready: false })
+  useEffect(() => {
+    if (!FIREBASE_MODE) return
+    let off = null
+    let gone = false
+    import('../lib/firestore-sync.js').then(m => { if (!gone) off = m.onFbAuthChange(setAuth) }).catch(() => {})
+    return () => { gone = true; if (off) off() }
+  }, [])
+  return auth
+}
+
+/** What the person is told when a Firebase Auth call fails: the plain sentence for
+ *  a code people can act on, else the generic sentence with the code in parentheses
+ *  for support. Null when the error carries no auth code at all — those are this
+ *  project's own server answers, which already speak plainly, and the caller falls
+ *  back to their message. The raw "Firebase: Error (auth/…)" string is never it. */
+export function fbErrorMessage(e) {
+  const code = e?.code || ''
+  if (!code) return null
+  const known = googleLinkErrorText(code)
+  if (known) return t(known)
+  return t('Something went wrong with Google sign-in.') + ' (' + code + ')'
+}
 
 /** The sign-in / create-account form. `onSignedIn` fires after a successful ceremony,
  *  the Login screen uses it to step into the app (the store stays in local/guest mode;
@@ -40,7 +71,7 @@ export function FirebaseSignIn({ onSignedIn } = {}) {
   const run = async (fn, okMsg) => {
     setBusy(true)
     try { await fn(); if (okMsg) toast(okMsg); if (onSignedIn) onSignedIn() }
-    catch (e) { if (e?.name !== 'NotAllowedError' && e?.name !== 'AbortError') toast(e?.message || t('Something went wrong')) }
+    catch (e) { if (e?.name !== 'NotAllowedError' && e?.name !== 'AbortError') toast(fbErrorMessage(e) || e?.message || t('Something went wrong')) }
     finally { setBusy(false) }
   }
   if (auth.user) return (
@@ -72,7 +103,7 @@ export default function FirebaseAccount() {
   const run = async (fn, okMsg) => {
     setBusy(true)
     try { await fn(); if (okMsg) toast(okMsg) }
-    catch (e) { if (e?.name !== 'NotAllowedError' && e?.name !== 'AbortError') toast(e?.message || t('Something went wrong')) }
+    catch (e) { if (e?.name !== 'NotAllowedError' && e?.name !== 'AbortError') toast(fbErrorMessage(e) || e?.message || t('Something went wrong')) }
     finally { setBusy(false) }
   }
   return (

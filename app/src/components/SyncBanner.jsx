@@ -4,6 +4,7 @@ import { useStore } from '../store/useStore.js'
 import { DEMO } from '../lib/demo.js'
 import { t } from '../lib/i18n.js'
 import { connectionView, actionLabel, syncNowWithToast, pairAgain, connectServer, signInAgain, useOnline } from './ServerSync.jsx'
+import { useFbAuth } from './FirebaseAccount.jsx'
 import Icon from './Icon.jsx'
 
 // How long a change may sit unsent while the server is reachable before it is worth a word: the
@@ -32,6 +33,12 @@ function useConnection() {
   const guest = useStore(s => s.isGuest())
   const onboarding = useStore(s => s.needsMobileOnboarding)
   const online = useOnline()
+  // Firebase mode: the store stays in local/guest mode under a live Firebase
+  // session by design (the sync engine keys off the session, not the store), so
+  // the store alone would call a signed-in person a guest forever. The session is
+  // the truth: while one is live there is no guest line to show. The hook is inert
+  // outside Firebase builds, and with no session nothing here changes.
+  const fbAuth = useFbAuth()
   const [waited, setWaited] = useState(false)
   const status = sync?.status
   useEffect(() => {
@@ -44,8 +51,8 @@ function useConnection() {
   const view = connectionView(sync, { online })
   // Signed out on the web, the sign-in screen is the whole app: it hears only that the server
   // ended the session, and that the changes are still here.
-  const show = !DEMO && !onboarding && !!view?.banner && (!!user || guest || status === 'auth') && (status !== 'pending' || waited)
-  return { view, show, user, status }
+  const show = !DEMO && !onboarding && !!view?.banner && (!!user || guest || status === 'auth') && (status !== 'pending' || waited) && !fbAuth.user
+  return { view, show, user, status, fbAuth }
 }
 
 // "Show connection status" (#369, #330): on by default, and an older profile without the key

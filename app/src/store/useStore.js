@@ -25,6 +25,7 @@ import { RTL_LANGS } from '../lib/i18n-core.js'
 import { DEFAULT_TEMPLATE_ID } from '../lib/structuralBalanceTemplates.js'
 
 import { WC_DEFAULT } from '../lib/workout-controls.js'
+import { FIREBASE_MODE } from '../lib/firebase-config.js'
 import { sanitizeAccent } from '../lib/accent.js'
 
 const KEY = 'gym_state_v1'
@@ -1291,6 +1292,13 @@ export const useStore = create((set, get) => {
     S: S0,
     user: user0,
     ready: false,
+    // A cloud backup of a workout in progress that this device cannot prove is its own
+    // (lib/firestore-model.js resolveActiveBackup): held here, OUTSIDE S — so it never
+    // enters sync, a merge, or history — until the user takes it up through the same
+    // resume affordance Home gives a running workout (resumePendingActive). A backup
+    // proven to be this device's never lands here: the sync layer restores it as
+    // S.active directly, like the local saved copy does.
+    pendingActive: null,
     // The connection as the screens show it — see statusOf above for every field.
     sync: sync0,
     /* Instance capabilities from GET /api/config. `config.coach` is present only when the owner
@@ -1384,6 +1392,32 @@ export const useStore = create((set, get) => {
     // them in instead (importBackup). null when there are none, when nobody is signed in, or when
     // the server cannot be asked — the replace then goes as it always has.
     async importConflict(backup) {
+      // Firebase mode: the store user stays null under a live session by design, so
+      // the server check below can never run there — and the replace it would have
+      // guarded is exactly the dangerous one, since the sync layer's push deletes
+      // every cloud doc the backup lacks, unnamed (the A6 hole). The session and
+      // the cloud copy live in the sync layer, so ask it instead: the session is
+      // read from there, never from the store (the guest surfaces' rule).
+      if (!get().user && FIREBASE_MODE) {
+        let fb = null
+        try { fb = await import('../lib/firestore-sync.js') } catch { return null }
+        const fbUser = fb.currentFbUser()
+        if (!fbUser) return null // no session: the replace stays on this device, as it always has
+        const cloud = fb.fbCloudState()
+        // Signed in but the cloud copy is not in view yet (the first load has not
+        // landed): what a replace would delete cannot be named, so the caller is
+        // told to refuse rather than guess at an empty cloud.
+        if (!cloud) return { blocked: true }
+        const key = w => entryKey('workouts', w)
+        const inBackup = new Set((Array.isArray(backup?.workouts) ? backup.workouts : []).filter(Boolean).map(key))
+        const server = (Array.isArray(cloud.state?.workouts) ? cloud.state.workouts : []).filter(Boolean)
+        const onServer = new Set(server.map(key))
+        const workouts = server.filter(w => !inBackup.has(key(w))).length
+        // This device's own workouts the cloud has not received yet go the same way.
+        const mine = (get().S.workouts || []).filter(w => w && !inBackup.has(key(w)) && !onServer.has(key(w))).length
+        importRead = { uid: fbUser.uid, state: cloud.state, rev: null }
+        return workouts + mine ? { workouts: workouts + mine, state: cloud.state, rev: null, local: mine > 0, fb: true } : null
+      }
       if (!get().user) return null
       let res
       try { res = await api('/api/data') } catch { return null }
@@ -1421,7 +1455,12 @@ export const useStore = create((set, get) => {
       // so the import keeps it (in the backup's unit). Only with none running does a backup taken
       // mid-workout bring its own session back. Both the replace and "Merge them in" dropped it.
       const running = carryActive(cur, next) || next.active || null
-      if (!mergeWith?.state || !uid) {
+      // Firebase mode's merge (importConflict's fb answer): the union is persisted
+      // locally and the sync layer's ordinary push carries it up. The merged state
+      // still holds every cloud entry, so that push deletes nothing — the property
+      // the whole guard exists for. No revision bookkeeping: Firestore has none.
+      const fbMerge = !uid && !!mergeWith?.fb && !!mergeWith?.state
+      if (!mergeWith?.state || (!uid && !fbMerge)) {
         stampRestore(next, [cur, server], now)
         // …and like a reset of what it replaces: an unsent change of another device from before it
         // no longer brings the replaced workouts back (lib/sync-merge.js stampReplace).
@@ -1430,6 +1469,15 @@ export const useStore = create((set, get) => {
         next.active = running
         const at = read?.rev != null ? { rev: read.rev, wid: read.state?._wid } : metaOf().base
         get().replaceState(next, !!uid, { baseRev: at?.rev ?? null, baseWid: at?.wid })
+        return
+      }
+      if (fbMerge) {
+        const others = mergeWith.local ? mergeStates(cur, mergeWith.state) : mergeWith.state
+        const merged = keepReset(others, keepReset(cur, Object.assign(clone(DEF), mergeStates(next, others, { prefer: 'a' }))))
+        stampRestore(merged, [cur, mergeWith.state, next], now)
+        merged._ts = now
+        merged.active = carryActive({ unit: next.unit, active: running }, merged)
+        persist(merged, true)
         return
       }
       const others = mergeWith.local ? mergeStates(cur, mergeWith.state) : mergeWith.state
@@ -1450,6 +1498,39 @@ export const useStore = create((set, get) => {
       if (push) { if (baseRev != null) replaceRev = { rev: baseRev, wid: baseWid }; else forceNext = true }
       persist(keepReset(get().S, dropRemovedFields(clone(S))), push)
     },
+
+    // The sync layer hands over a backed-up in-progress workout this device cannot prove
+    // is its own (see pendingActive above). Passing null clears the offer (the backup is
+    // gone, a live session took over, or the account signed out). A session already
+    // running here is never displaced by an offer.
+    offerActiveBackup(backup) {
+      if (!backup?.active || typeof backup.active !== 'object' || get().S.active) { set({ pendingActive: null }); return }
+      const cur = get().pendingActive
+      if (cur && cur.deviceId === (backup.deviceId || null) && (cur.updatedAt || 0) >= (backup.updatedAt || 0)) return
+      set({
+        pendingActive: {
+          active: clone(backup.active),
+          deviceId: backup.deviceId || null,
+          unit: backup.unit === 'lb' || backup.unit === 'kg' ? backup.unit : null,
+          updatedAt: backup.updatedAt || 0,
+        },
+      })
+    },
+    // The user took the offered backup up (Home's resume row): it becomes this device's
+    // live session, in this copy's unit like every carried session (carryActive), and
+    // from here the ordinary sync backs it up under this device like any other change
+    // to `active`. Never overwrites a session already running.
+    resumePendingActive() {
+      const p = get().pendingActive
+      set({ pendingActive: null })
+      if (!p?.active || get().S.active) return false
+      const active = carryActive({ unit: p.unit || get().S.unit, active: clone(p.active) }, get().S)
+      get().update(s => { s.active = active })
+      return true
+    },
+    // The user turned the offered backup down on this device. Local only: the doc stays
+    // the making device's to keep or clear, exactly as a running workout there would.
+    dismissPendingActive() { set({ pendingActive: null }) },
 
     // Fires after the moments where losing local data would actually hurt — a workout just
     // logged, a routine just edited — not on every keystroke. No-op off mobile or with the

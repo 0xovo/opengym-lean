@@ -249,6 +249,12 @@ export async function shareExportBlob(blob, filename) {
   await Share.share({ title: filename, url: uri })
 }
 
+// A share the user backed out of: the share sheet's own cancellation (an AbortError from the
+// web share API, Capacitor's "Share canceled" on native). One definition for every share the
+// app makes — Settings" backup export and the sheets' plan and workout shares — so the tell
+// cannot drift between them.
+export const shareDismissed = e => e?.name === "AbortError" || e?.message === "Share canceled"
+
 // Hand a self-contained HTML document (lib/plan-share.js planPrintHTML) to the OS print flow.
 // Android routes it through the system PrintManager — "Save as PDF", "Save to Drive", a real
 // printer; iOS through the print sheet — "Save to Files" (as PDF), share, print. Either way the

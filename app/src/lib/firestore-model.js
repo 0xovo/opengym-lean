@@ -11,7 +11,9 @@
 //   users/{uid}/measurements/{date}  one doc per measurement check-in (also keyed by `d`)
 //
 // `active` (the running workout) is never part of the split: upstream sync never syncs it
-// either, and a workout in progress on one device must not appear on another.
+// either, and a workout in progress on one device must not appear on another. It is backed
+// up separately, in a device-scoped side doc that never enters this split or the merge
+// (see "Active backup" below): users/{uid}/activeBackup/{deviceId}.
 //
 // One doc per item keeps every doc far under Firestore's 1 MiB ceiling no matter how long
 // the history grows, and lets a device write only the entries it actually changed.
@@ -58,8 +60,20 @@ export function splitState(S) {
     const m = new Map()
     for (const x of Array.isArray(S?.[field]) ? S[field] : []) {
       if (!x || typeof x !== 'object') continue
-      const k = key(x)
+      let k = key(x)
       if (k == null || k === 'undefined' || k === '') continue
+      // Two id-less workouts on the same day at the same start share the fallback key
+      // `${d}|${start}` above and used to overwrite each other in this map — two
+      // workouts in, one Firestore doc out, one of them silently gone from the cloud.
+      // The first keeps the plain key it has always had; the later ones take an
+      // occurrence suffix (`#2`, `#3`, …) instead. Only the fallback case is
+      // suffixed: id-carrying entries keep the plain overwrite-by-id behaviour, and
+      // a lone id-less workout's key (and doc) is exactly what it was before.
+      if (m.has(k) && field === 'workouts' && x.id == null) {
+        let n = 2
+        while (m.has(`${k}#${n}`)) n++
+        k = `${k}#${n}`
+      }
       m.set(k, sanitize(x))
     }
     lists[coll] = m
@@ -83,6 +97,63 @@ export function joinDocs({ meta = {}, lists = {} } = {}) {
   delete S.lastGymCardId
   delete S.checkIn
   return S
+}
+
+// ---- Active backup (mid-workout autosave) ---------------------------------------------------
+//
+// The split above deliberately keeps `active` out of the merged state, and that stays: a
+// backed-up session must never silently become another device's live session, and a
+// half-finished session must never land in `workouts` (history). But localStorage was the
+// only copy of a running workout, so losing the app container mid-workout lost the session
+// even for a signed-in sync user. The backup is a side doc, one per device:
+//
+//   users/{uid}/activeBackup/{deviceId}   { active, deviceId, unit, updatedAt }
+//
+// written and read only by lib/firestore-sync.js, through the same debounced push as every
+// other change. It is keyed by the device that is running the workout (lib/push.js
+// deviceId(), persisted in localStorage as `gym_device`), so each device overwrites and
+// clears only its own doc, and a backup's origin is provable exactly while that device id
+// survives on the device that made it.
+
+export const ACTIVE_BACKUP_COLL = 'activeBackup'
+
+/** The backup doc for state `S` running on `deviceId`, or null when there is nothing to
+ *  back up (no running workout, or no device id to scope it to). */
+export function activeBackupDoc(S, deviceId, now = Date.now()) {
+  const active = sanitize(S?.active)
+  if (!active || typeof active !== 'object' || !deviceId) return null
+  return { active, deviceId: String(deviceId), unit: S?.unit === 'lb' ? 'lb' : 'kg', updatedAt: now }
+}
+
+/** What identifies a backup's content for change detection: the session, its device and
+ *  its unit. `updatedAt` is deliberately out — a fresh stamp alone is not a change worth
+ *  a write, and including it would make every push rewrite the doc. */
+export function activeBackupHash(doc) {
+  if (!doc) return null
+  return entryHash({ active: doc.active ?? null, deviceId: doc.deviceId ?? null, unit: doc.unit ?? null })
+}
+
+/**
+ * Decide what a fresh start may do with the account's backup docs (`backups`, as read from
+ * the activeBackup subcollection):
+ *   - a workout already running locally wins outright: nothing is restored, nothing is
+ *     offered (the local restore path already handled that case);
+ *   - a backup this device can prove is its own (its `deviceId` is the one persisted on
+ *     this device) comes back as the live session: `restore`;
+ *   - any other backup — another device's, or one whose device id was lost with the app
+ *     container — is only ever `offer`, the newest one: the caller surfaces it through
+ *     the resume affordance and the user chooses to start it. Never auto-started.
+ */
+export function resolveActiveBackup(backups, { deviceId = null, localActive = null } = {}) {
+  const docs = (Array.isArray(backups) ? backups : [])
+    .filter(d => d && typeof d === 'object' && d.active && typeof d.active === 'object')
+  if (localActive) return { restore: null, offer: null }
+  if (deviceId) {
+    const own = docs.find(d => d.deviceId === deviceId)
+    if (own) return { restore: own, offer: null }
+  }
+  const newest = docs.slice().sort((a, b) => (Number(b.updatedAt) || 0) - (Number(a.updatedAt) || 0))[0] || null
+  return { restore: null, offer: newest }
 }
 
 /** Per-doc hashes of a split state: { meta: hash, lists: { [coll]: Map(key → hash) } }. */
