@@ -68,15 +68,26 @@ export function googleLinkErrorText(code) {
     case 'auth/link-not-completed':
       return LINK_NOT_COMPLETED_TEXT
     case 'auth/popup-blocked':
-      return 'The sign-in window was blocked. Allow popups for this site, then try again.'
+      return 'The browser blocked the Google window. Allow popups for this site and try again.'
     case 'auth/cancelled-popup-request':
     case 'auth/popup-closed-by-user':
-      return 'The sign-in window was closed before it finished.'
+      return 'The Google window was closed before finishing.'
     case 'auth/network-request-failed':
       return 'The network failed. Check your connection and try again.'
     default:
       return null
   }
+}
+
+/** Plain-language text for a failed account action, or null when the error is
+ *  not a Firebase Auth error and its own message should be shown instead (the
+ *  sync server's messages are already plain language). Raw Firebase strings
+ *  ("Firebase: Error (auth/...)") are never fit to show a user. */
+export function accountErrorText(e) {
+  const mapped = googleLinkErrorText(e?.code)
+  if (mapped) return mapped
+  if (typeof e?.code === 'string' && e.code.startsWith('auth/')) return 'That did not finish. Try again.'
+  return null
 }
 
 /** What a finished Google LINK redirect means, decided from the three things the

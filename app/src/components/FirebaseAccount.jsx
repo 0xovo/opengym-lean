@@ -1,8 +1,8 @@
 import { useEffect, useState } from 'react'
 import { useUI } from '../store/useUI.js'
 import { t } from '../lib/i18n.js'
-import { FIREBASE_MODE } from '../lib/firebase-config.js'
-import { googleLinkErrorText } from '../lib/signin-methods.js'
+import { firebaseEnabled } from '../lib/firebase-config.js'
+import { googleLinkErrorText, accountErrorText } from '../lib/signin-methods.js'
 import { Button } from './ui.jsx'
 
 // Firebase mode (Phase 2): passkey sign-in + Firestore sync controls. The sync engine and
@@ -15,8 +15,14 @@ export function useFb() {
   const [auth, setAuth] = useState({ user: null, ready: false })
   useEffect(() => {
     let off = null
-    import('../lib/firestore-sync.js').then(m => { setMod(m); off = m.onFbAuthChange(setAuth) }).catch(() => {})
-    return () => { if (off) off() }
+    let disposed = false
+    import('../lib/firestore-sync.js').then(m => {
+      // Unmounted before the import landed: subscribing now would strand the
+      // callback in the module's listener set with no cleanup left to remove it.
+      if (disposed) return
+      setMod(m); off = m.onFbAuthChange(setAuth)
+    }).catch(() => {})
+    return () => { disposed = true; if (off) off() }
   }, [])
   return { mod, auth }
 }
@@ -28,12 +34,12 @@ export const sessionLabel = user => (user && (user.username || user.email || use
 
 /** The Firebase auth state alone, for surfaces that only need to know whether a
  *  session exists and what it is called (the connection banner, the Settings
- *  account card): unlike useFb it subscribes ONLY in a Firebase-mode build, so a
+ *  account card): unlike useFb it subscribes ONLY in an effectively Firebase-enabled build, so a
  *  local or demo build never even loads the sync module for it. */
 export function useFbAuth() {
   const [auth, setAuth] = useState({ user: null, ready: false })
   useEffect(() => {
-    if (!FIREBASE_MODE) return
+    if (!firebaseEnabled) return
     let off = null
     let gone = false
     import('../lib/firestore-sync.js').then(m => { if (!gone) off = m.onFbAuthChange(setAuth) }).catch(() => {})
@@ -67,11 +73,20 @@ export function FirebaseSignIn({ onSignedIn } = {}) {
   // or just landed from a Google redirect — steps into the app the same way a fresh
   // sign-in does, instead of leaving the Login screen showing a "signed in" line.
   useEffect(() => { if (auth.user && onSignedIn) onSignedIn() }, [auth.user, onSignedIn])
+  // A Google redirect sign-in that failed on the way back (standalone and mobile
+  // take the redirect path) leaves its outcome with the sync module; surface it
+  // here, or this screen just reappears with no explanation.
+  useEffect(() => {
+    if (!mod?.fbSignInOutcome) return
+    let live = true
+    mod.fbSignInOutcome().then(o => { if (live && o?.error) toast(accountErrorText(o) ? t(accountErrorText(o)) : t('Something went wrong')) }).catch(() => {})
+    return () => { live = false }
+  }, [mod])
   if (!mod) return null
   const run = async (fn, okMsg) => {
     setBusy(true)
     try { await fn(); if (okMsg) toast(okMsg); if (onSignedIn) onSignedIn() }
-    catch (e) { if (e?.name !== 'NotAllowedError' && e?.name !== 'AbortError') toast(fbErrorMessage(e) || e?.message || t('Something went wrong')) }
+    catch (e) { if (e?.name !== 'NotAllowedError' && e?.name !== 'AbortError') toast(accountErrorText(e) ? t(accountErrorText(e)) : (e?.message || t('Something went wrong'))) }
     finally { setBusy(false) }
   }
   if (auth.user) return (
@@ -103,7 +118,7 @@ export default function FirebaseAccount() {
   const run = async (fn, okMsg) => {
     setBusy(true)
     try { await fn(); if (okMsg) toast(okMsg) }
-    catch (e) { if (e?.name !== 'NotAllowedError' && e?.name !== 'AbortError') toast(fbErrorMessage(e) || e?.message || t('Something went wrong')) }
+    catch (e) { if (e?.name !== 'NotAllowedError' && e?.name !== 'AbortError') toast(accountErrorText(e) ? t(accountErrorText(e)) : (e?.message || t('Something went wrong'))) }
     finally { setBusy(false) }
   }
   return (

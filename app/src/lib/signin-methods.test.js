@@ -64,9 +64,9 @@ describe('googleLinkErrorText', () => {
     expect(googleLinkErrorText('auth/operation-not-allowed')).toBe('Google sign-in is not switched on for this app.')
   })
   it('names the popup cases plainly', () => {
-    expect(googleLinkErrorText('auth/popup-blocked')).toBe('The sign-in window was blocked. Allow popups for this site, then try again.')
-    expect(googleLinkErrorText('auth/cancelled-popup-request')).toBe('The sign-in window was closed before it finished.')
-    expect(googleLinkErrorText('auth/popup-closed-by-user')).toBe('The sign-in window was closed before it finished.')
+    expect(googleLinkErrorText('auth/popup-blocked')).toBe('The browser blocked the Google window. Allow popups for this site and try again.')
+    expect(googleLinkErrorText('auth/cancelled-popup-request')).toBe('The Google window was closed before finishing.')
+    expect(googleLinkErrorText('auth/popup-closed-by-user')).toBe('The Google window was closed before finishing.')
   })
   it('names the network case plainly', () => {
     expect(googleLinkErrorText('auth/network-request-failed')).toBe('The network failed. Check your connection and try again.')

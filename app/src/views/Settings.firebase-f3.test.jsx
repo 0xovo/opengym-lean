@@ -8,12 +8,12 @@ globalThis.IS_REACT_ACT_ENVIRONMENT = true
 
 /* F3 fixes in Settings: the legacy server sign-in rows are server mode only (they call
    /api/register, /api/login and /api/device-link endpoints a Firebase deployment does not
-   ship); the Reset everything dialog keys its wording on Firebase mode, not on the store
-   user (always null in Firebase mode, while the reset still wipes the synced account); the
+   ship); the Reset everything dialog keys its wording on the live Firebase session, not on
+   the store user (always null in Firebase mode, while the reset still wipes the synced account); the
    Admin dashboard rows are gone (no /admin route exists); and a mobile export whose write
    fails says so, while a dismissed share sheet stays silent. */
 const mocks = vi.hoisted(() => {
-  const state = { S: null, user: null, sync: null, config: null, FB: false, MOBILE: false, kept: [] }
+  const state = { S: null, user: null, sync: null, config: null, FB: false, MOBILE: false, kept: [], fbUser: null }
   state.toast = vi.fn()
   state.confirmSheet = vi.fn()
   state.shareExport = vi.fn(async () => {})
@@ -55,6 +55,7 @@ vi.mock('../lib/firebase-config.js', () => ({
 }))
 vi.mock('../components/FirebaseAccount.jsx', () => ({ default: () => null, FirebaseSignIn: () => null, useFb: () => ({ mod: null, auth: { user: null, ready: true } }), useFbAuth: () => ({ user: null, ready: true, backedUp: null }), sessionLabel: () => null }))
 vi.mock('../components/SignInMethods.jsx', () => ({ default: () => null }))
+vi.mock('../lib/firestore-sync.js', () => ({ currentFbUser: () => mocks.fbUser }))
 vi.mock('../lib/push.js', () => ({ pushSupported: () => false, enablePush: vi.fn(), disablePush: vi.fn(), sendTestPush: vi.fn(), syncPushSubscription: vi.fn() }))
 vi.mock('../lib/wakelock.js', () => ({ wakeLockSupported: () => false }))
 vi.mock('../lib/mobile.js', () => ({
@@ -97,6 +98,7 @@ beforeEach(() => {
   mocks.config = null
   mocks.FB = false
   mocks.MOBILE = false
+  mocks.fbUser = null
   for (const f of [mocks.toast, mocks.confirmSheet, mocks.shareExport, mocks.shareExportBlob, mocks.api]) f.mockClear()
   mocks.shareExport.mockImplementation(async () => {})
   mocks.shareExportBlob.mockImplementation(async () => {})
@@ -107,6 +109,7 @@ const openResetDialog = async () => {
   const page = mount(<Settings page="data" />)
   await settle()
   act(() => rowByTitle(page, 'Reset everything').click())
+  await settle() // the dialog waits on the live-session check
   expect(mocks.confirmSheet).toHaveBeenCalledTimes(1)
   return mocks.confirmSheet.mock.calls[0][0]
 }
@@ -127,15 +130,17 @@ describe('F3: legacy server sign-in rows in Firebase mode', () => {
   })
 })
 
-describe('F3: reset wording keys on Firebase mode', () => {
-  it('Firebase mode: says the synced account is deleted on every device, even with no store user', async () => {
+describe('F3: reset wording keys on the live Firebase session', () => {
+  it('Firebase session live: says the synced account is deleted on every device, even with no store user', async () => {
     mocks.FB = true
+    mocks.fbUser = { uid: 'fb1' }
     mocks.user = null
     expect((await openResetDialog()).message).toBe(FB_RESET)
   })
 
-  it('Firebase mode: the Firebase wording wins even when a store user exists', async () => {
+  it('Firebase session live: the Firebase wording wins even when a store user exists', async () => {
     mocks.FB = true
+    mocks.fbUser = { uid: 'fb1' }
     mocks.user = { id: 'u1', name: 'andi' }
     expect((await openResetDialog()).message).toBe(FB_RESET)
   })

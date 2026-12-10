@@ -23,7 +23,7 @@ import { wakeLockSupported } from '../lib/wakelock.js'
 import { t, tn, LANGS, INSTR_LANGS, EXERCISE_NAME_LANGS, baseLang, dateLocale } from '../lib/i18n.js'
 import { effectiveLang } from '../lib/default-lang.js'
 import { DEMO, REPO } from '../lib/demo.js'
-import { FIREBASE_MODE, firebaseEnabled } from '../lib/firebase-config.js'
+import { firebaseEnabled } from '../lib/firebase-config.js'
 import FirebaseAccount, { useFbAuth, sessionLabel } from '../components/FirebaseAccount.jsx'
 import SignInMethods from '../components/SignInMethods.jsx'
 import AgentConnections, { AgentConnectionsNote } from '../components/AgentConnections.jsx'
@@ -67,7 +67,7 @@ let lastQuery = { q: '', key: null }
 export function SettingsRoute() {
   const { page } = useParams()
   const loc = useLocation()
-  const ctx = { user: useStore(s => s.user), mobile: MOBILE, fb: FIREBASE_MODE }
+  const ctx = { user: useStore(s => s.user), mobile: MOBILE, fb: firebaseEnabled }
   if (page && (!PAGES[page] || !pageVisible(PAGES[page].parent || page, ctx))) return <Navigate to="/settings" replace />
   return <Settings key={page || 'root'} page={page || null} find={loc.state?.find || null} via={loc.state?.via || null} />
 }
@@ -101,7 +101,7 @@ export default function Settings({ page = null, find = null, via = null }) {
   // here and by the password row, whose "Remove" depends on there being a passkey. Server-mode
   // accounts only: in the Firebase build the Sign-in methods card is the one home for passkeys,
   // so this list is not even fetched there.
-  const passkeys = usePasskeys(!!user && !MOBILE && !DEMO && !FIREBASE_MODE && (page === 'account'))
+  const passkeys = usePasskeys(!!user && !MOBILE && !DEMO && !firebaseEnabled && (page === 'account'))
   const [credsV, setCredsV] = useState(0)
   const credsChanged = () => { passkeys.load(); setCredsV(v => v + 1) }
   const { update, importConflict, importBackup, setUnit, resetEverything: resetAll, setUser, pullState, pushState, resetDemo } = useStore()
@@ -332,13 +332,19 @@ export default function Settings({ page = null, find = null, via = null }) {
     onConfirm: () => leave('everywhere', t('Signed out on all devices')),
   })
   // Signed in, the empty state is pushed to the profile like any other change, so the wipe
-  // reaches the server and every device that syncs with it — the dialog has to say so.
-  // The wording keys on the mode, not on the store user: in Firebase mode the store user is
-  // always null, but the reset still wipes the synced (Firestore) account, so it reaches every
-  // device — the dialog has to say that, not "on this device".
-  const resetEverything = () => confirmSheet({
+  // reaches every device it syncs to — the dialog has to say so. The wording keys
+  // on whether a synced session is actually live, not on the build mode or the
+  // store user: in Firebase mode the store user is always null, but the reset
+  // still wipes the synced (Firestore) account. Ask the sync module (loaded on
+  // demand, Firebase builds only) before choosing words.
+  const resetEverything = async () => {
+    let fbSignedIn = false
+    if (firebaseEnabled) {
+      try { fbSignedIn = !!(await import('../lib/firestore-sync.js')).currentFbUser() } catch { /* local words it is */ }
+    }
+    confirmSheet({
     title: t('Reset everything?'),
-    message: FIREBASE_MODE
+    message: fbSignedIn
       ? t('Deletes your plan, workouts, body weight, photos and videos from your synced account and on every device it syncs to. This cannot be undone.')
       : user
       ? t('Deletes your plan, workouts, body weight, photos and videos from your profile on this server and on every signed-in device. This cannot be undone.')
@@ -349,7 +355,8 @@ export default function Settings({ page = null, find = null, via = null }) {
       nav('/home'); toast(t('All data reset'))
       clearMediaAfterReset(!!user).catch(() => {})
     },
-  })
+    })
+  }
 
   /* ---------------- what the pages and the search need to know about this device ---------------- */
   const canVibrate = vibrateSupported()
@@ -359,7 +366,7 @@ export default function Settings({ page = null, find = null, via = null }) {
     profiles: (S.equipProfiles || []).length > 0, nameLang: EXERCISE_NAME_LANGS.includes(baseLang(lang)),
     pushOK: !MOBILE && pushSupported(), reminderOn: !!S.reminder?.on, nudge: !!S.reminder?.nudge,
     autoBackup: !!S.autoBackup, synced: !!sync, installTip: !MOBILE && !standalone(), androidWeb: IS_ANDROID,
-    fb: FIREBASE_MODE,
+    fb: firebaseEnabled,
   }
   const mode = scheduleModeOf(S)
   const layout = ['list', 'compact', 'focus'].includes(S.workoutView) ? S.workoutView : 'cards'
@@ -791,14 +798,14 @@ export default function Settings({ page = null, find = null, via = null }) {
     account: () => <>
       {/* Firebase mode (Phase 2): the passkey + Firestore sync block. The upstream server
           sections below stay as they are; in a Firebase build this is the live one. */}
-      {FIREBASE_MODE && <FirebaseAccount />}
+      {firebaseEnabled && <FirebaseAccount />}
       {/* Firebase mode: account linking (Google + passkeys), the one place sign-in
           methods are managed. Self-hides when signed out. */}
-      {FIREBASE_MODE && <SignInMethods />}
+      {firebaseEnabled && <SignInMethods />}
       {/* Firebase mode: agent (MCP) tokens for the account. In a local-only
           build there is nothing for an outside agent to reach, so the note
           says that in one line instead of a dead card. */}
-      {FIREBASE_MODE ? <AgentConnections /> : <AgentConnectionsNote />}
+      {firebaseEnabled ? <AgentConnections /> : <AgentConnectionsNote />}
       {/* The server: which one, which account, how that stands, "Sync now". A paired phone's
           Admin and Disconnect sit in the same block; a browser's account rows follow in their own. */}
       {user && !DEMO && <ServerSyncSection>
@@ -825,8 +832,8 @@ export default function Settings({ page = null, find = null, via = null }) {
           {/* The server account's passkey list and device-link code (#95). In the Firebase
               build these never mount: Sign-in methods is the single home for passkeys there,
               and this backend has no /api/account/passkeys here to read. */}
-          {!FIREBASE_MODE && <PasskeysRow state={passkeys.st} changed={credsChanged} />}
-          {!FIREBASE_MODE && <DeviceLinkRow state={passkeys.st} />}
+          {!firebaseEnabled && <PasskeysRow state={passkeys.st} changed={credsChanged} />}
+          {!firebaseEnabled && <DeviceLinkRow state={passkeys.st} />}
           <Row icon="qr" iconTint="var(--blue)" title={t('Pair the mobile app')} subtitle={t('Connect the openGym app on your phone to this account.')} accessory="chevron"
             onClick={() => useUI.getState().openSheet(close => <PairSheet close={close} />)} />
           {pwOn && <PasswordRow version={credsV} />}
@@ -838,12 +845,12 @@ export default function Settings({ page = null, find = null, via = null }) {
               and /api/device-link endpoints, which a Firebase deployment does not ship — in
               Firebase mode FirebaseAccount and SignInMethods above are the account UI, so
               these rows are server mode only, like PasskeysRow and DeviceLinkRow above. */}
-          {!FIREBASE_MODE && <Row icon="plusCircle" iconTint="var(--acc)" title={t('Create passkey profile')} subtitle={t('Keeps your data safe and separate per person.')} accessory="chevron" onClick={registerHere} />}
-          {!FIREBASE_MODE && <Row icon="fingerprint" iconTint="var(--blue)" title={t('Sign in with passkey')} accessory="chevron" onClick={passkeySignIn} />}
+          {!firebaseEnabled && <Row icon="plusCircle" iconTint="var(--acc)" title={t('Create passkey profile')} subtitle={t('Keeps your data safe and separate per person.')} accessory="chevron" onClick={registerHere} />}
+          {!firebaseEnabled && <Row icon="fingerprint" iconTint="var(--blue)" title={t('Sign in with passkey')} accessory="chevron" onClick={passkeySignIn} />}
           {/* The Login screen offers both of these; a guest who skipped it had no way to either from here. */}
           {pwOn && <Row icon="plusCircle" iconTint="var(--orange)" title={t('Create profile with a password')} accessory="chevron" onClick={openPasswordRegister} />}
           {pwOn && <Row icon="key" iconTint="var(--orange)" title={t('Sign in with password')} accessory="chevron" onClick={() => openPasswordSignIn()} />}
-          {!FIREBASE_MODE && <Row icon="qr" iconTint="var(--blue)" title={t('Use a code from your other device')} accessory="chevron" onClick={openDeviceLinkRedeem} />}
+          {!firebaseEnabled && <Row icon="qr" iconTint="var(--blue)" title={t('Use a code from your other device')} accessory="chevron" onClick={openDeviceLinkRedeem} />}
           <KeptChangesRows />
         </> : pwOn ? <>
           {/* No passkeys in this browser (plain http on a LAN address, say): a password is the way in. */}

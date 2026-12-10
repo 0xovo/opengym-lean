@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import { useUI } from '../store/useUI.js'
 import { t } from '../lib/i18n.js'
 import { dateLocale } from '../lib/i18n-core.js'
-import { deriveSignInMethods, canRemovePasskey, canUnlinkGoogle } from '../lib/signin-methods.js'
+import { deriveSignInMethods, canRemovePasskey, canUnlinkGoogle, accountErrorText } from '../lib/signin-methods.js'
 import { confirmSheet } from '../sheets.jsx'
 import { useFb, fbErrorMessage } from './FirebaseAccount.jsx'
 import { Button } from './ui.jsx'
@@ -33,8 +33,11 @@ const rowStyle = { display: 'flex', alignItems: 'center', gap: 12, padding: '10p
 export default function SignInMethods() {
   const toast = useUI(s => s.toast)
   const { mod, auth } = useFb()
-  const [data, setData] = useState(null) // { username, providers, passkeys } from the server
-  const [loadErr, setLoadErr] = useState('')
+  // The list is scoped to the uid it was loaded for: signing out and into another
+  // account without leaving Settings must never show (or act on) the previous
+  // account's passkeys while the new list loads or if its load fails.
+  const [data, setData] = useState(null) // { forUid, value: { username, providers, passkeys } }
+  const [loadErr, setLoadErr] = useState(null) // { forUid, message }
   const [linkError, setLinkError] = useState('') // a link failure said in the card, not only in a toast
   const [busy, setBusy] = useState(false)
   const [name, setName] = useState('')
@@ -46,13 +49,28 @@ export default function SignInMethods() {
   const authUid = auth.user?.uid || null
   useEffect(() => { setLinkError('') }, [authUid])
 
+  const uid = auth.user?.uid || null
+  const uidRef = useRef(uid)
+  uidRef.current = uid
   const load = useCallback(async () => {
-    if (!mod || !auth.user) return null
-    try { const next = await mod.fbSignInMethods(); setData(next); setLoadErr(''); return next }
-    catch (e) { setLoadErr(e?.message || t('Something went wrong')); return null }
-  }, [mod, auth.user])
+    if (!mod || !uid) return null
+    const forUid = uid
+    try {
+      const value = await mod.fbSignInMethods()
+      if (uidRef.current === forUid) { setData({ forUid, value }); setLoadErr(null) }
+      return value
+    } catch (e) {
+      if (uidRef.current === forUid) setLoadErr({ forUid, message: e?.message || t('Something went wrong') })
+      return null
+    }
+  }, [mod, uid])
 
   useEffect(() => { load() }, [load])
+
+  // The typed username, the ask-name form and the busy flag belong to the
+  // account they were started under: switching accounts in place must not
+  // carry one account's half-typed name (or a stuck busy state) to the next.
+  useEffect(() => { setName(''); setAskName(false); setBusy(false) }, [uid])
 
   // Coming back from a Google link redirect: report how it went in the card
   // (a toast alone is how the did-not-finish return once passed unnoticed),
@@ -63,24 +81,26 @@ export default function SignInMethods() {
     if (!mod || outcomeTaken.current) return
     outcomeTaken.current = true
     let cancelled = false
+    const forUid = uidRef.current
+    const stale = () => cancelled || uidRef.current !== forUid
     const collect = async attempt => {
       let out
       try { out = await mod.fbLinkOutcome() } catch (e) {
         // Collecting the outcome is part of the link: its failure is shown in
         // the card like any other link failure, never swallowed.
-        if (!cancelled) setLinkError(fbErrorMessage(e) || e?.message || t('Something went wrong'))
+        if (!stale()) setLinkError(fbErrorMessage(e) || e?.message || t('Something went wrong'))
         return
       }
-      if (cancelled) return
+      if (stale()) return
       if (!out) {
         // Asked too early (the sync startup had not collected the return
         // yet): ask once more shortly, or a landed outcome would sit unread
         // for the rest of this mount.
-        if (attempt === 0) setTimeout(() => { if (!cancelled) collect(1) }, 1500)
+        if (attempt === 0) setTimeout(() => { if (!stale()) collect(1) }, 1500)
         return
       }
       const fresh = await load()
-      if (cancelled) return
+      if (stale()) return
       if (fresh && deriveSignInMethods(fresh).googleLinked) { setLinkError(''); toast(t('Google linked')); return }
       if (out.error) {
         const text = fbErrorMessage(out) || out.message || t('Something went wrong')
@@ -95,19 +115,25 @@ export default function SignInMethods() {
   if (!mod || !auth.user) return null
 
   const run = async (fn, okMsg, after, onError) => {
+    const forUid = uid
     setBusy(true)
     try {
       const out = await fn()
       if (out && out.redirect) return // the page is leaving for Google; nothing to report
+      // The account switched while this was in flight: its result (and its
+      // toast) belong to the previous account, not the one now on screen.
+      if (uidRef.current !== forUid) return
       if (okMsg) toast(okMsg)
       if (after) after()
       load()
     } catch (e) {
+      if (uidRef.current !== forUid) return
       if (e?.name === 'NotAllowedError' || e?.name === 'AbortError') return
-      const text = fbErrorMessage(e) || e?.message || t('Something went wrong')
+      const friendly = accountErrorText(e)
+      const text = fbErrorMessage(e) || (friendly ? t(friendly) : (e?.message || t('Something went wrong')))
       if (onError) onError(text)
       toast(text)
-    } finally { setBusy(false) }
+    } finally { if (uidRef.current === forUid) setBusy(false) }
   }
 
   // Starting a link attempt clears the last one's message; a failure lands
@@ -117,7 +143,9 @@ export default function SignInMethods() {
     return run(() => mod.fbLinkGoogle(), t('Google linked'), null, text => setLinkError(text))
   }
 
-  const methods = data ? deriveSignInMethods(data) : null
+  const shown = data && data.forUid === uid ? data.value : null
+  const shownErr = loadErr && loadErr.forUid === uid ? loadErr.message : ''
+  const methods = shown ? deriveSignInMethods(shown) : null
   const passkeyMeta = c => [c.createdAt && t('Added {0}', when(c.createdAt)), c.backedUp && t('Synced passkey')].filter(Boolean).join(' · ')
 
   const removePasskey = c => confirmSheet({
@@ -145,12 +173,12 @@ export default function SignInMethods() {
           <Button disabled={busy} onClick={linkGoogle}>{t('Try again')}</Button>
         </div>
       )}
-      {!data && !loadErr && <div className="muted small">{t('Loading…')}</div>}
-      {!data && loadErr && <>
-        <div className="small" style={{ color: 'var(--red)', marginBottom: 10 }}>{loadErr}</div>
+      {!shown && !shownErr && <div className="muted small">{t('Loading…')}</div>}
+      {!shown && shownErr && <>
+        <div className="small" style={{ color: 'var(--red)', marginBottom: 10 }}>{shownErr}</div>
         <Button disabled={busy} onClick={load}>{t('Try again')}</Button>
       </>}
-      {data && methods && <>
+      {shown && methods && <>
         {/* Google */}
         <div style={rowStyle}>
           <div className="grow">
@@ -162,7 +190,7 @@ export default function SignInMethods() {
             : <Button disabled={busy} onClick={linkGoogle}>{t('Link Google')}</Button>}
         </div>
         {/* Passkeys */}
-        {data.passkeys.map(c => (
+        {shown.passkeys.map(c => (
           <div key={c.id} style={rowStyle}>
             <div className="grow">
               <div>{t('Passkey')}</div>
@@ -176,8 +204,8 @@ export default function SignInMethods() {
         )}
         {/* Add a passkey: under the account's username when it has one; a Google-first
             account picks the username now, and the link ceremony claims it. */}
-        {data.username || !askName
-          ? <Button disabled={busy} onClick={() => (data.username ? run(() => mod.fbAddPasskeyLinked(), t('Passkey added')) : setAskName(true))}>{t('Add a passkey')}</Button>
+        {shown.username || !askName
+          ? <Button disabled={busy} onClick={() => (shown.username ? run(() => mod.fbAddPasskeyLinked(), t('Passkey added')) : setAskName(true))}>{t('Add a passkey')}</Button>
           : <>
             <input className="input" placeholder={t('Username')} maxLength={40} value={name}
               onChange={e => setName(e.target.value)} autoComplete="username" />
