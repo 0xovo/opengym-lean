@@ -145,6 +145,20 @@ describe('F3: reset wording keys on the live Firebase session', () => {
     expect((await openResetDialog()).message).toBe(FB_RESET)
   })
 
+  it('Firebase mode with no live session: local wording, not the synced-account one', async () => {
+    // Pins live-session keying against mode-keying: a build in Firebase
+    // mode with nobody signed in deletes nothing synced, and the dialog
+    // must not claim it does. Mode-keying passes the two tests above and
+    // fails this one.
+    mocks.FB = true
+    mocks.fbUser = null
+    mocks.user = null
+    expect((await openResetDialog()).message).toBe(LOCAL_RESET)
+    mocks.confirmSheet.mockClear()
+    mocks.user = { id: 'u1', name: 'andi' }
+    expect((await openResetDialog()).message).toBe(SERVER_RESET)
+  })
+
   it('server mode: signed in keeps the server wording, a guest keeps the local wording', async () => {
     mocks.user = { id: 'u1', name: 'andi' }
     expect((await openResetDialog()).message).toBe(SERVER_RESET)
