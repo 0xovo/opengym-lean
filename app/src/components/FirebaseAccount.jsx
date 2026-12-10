@@ -61,6 +61,15 @@ export function fbErrorMessage(e) {
   return t('Something went wrong with Google sign-in.') + ' (' + code + ')'
 }
 
+/** The words a failed account action is reported in, composed in one place:
+ *  fbErrorMessage first (known sentence, or the generic one with the code
+ *  kept for support), then the account mapper, then the error's own plain
+ *  message. Keying on the mapper alone dropped the code from every
+ *  unlisted auth failure. */
+export function fbActionError(e) {
+  return fbErrorMessage(e) || (accountErrorText(e) ? t(accountErrorText(e)) : (e?.message || t('Something went wrong')))
+}
+
 /** The sign-in / create-account form. `onSignedIn` fires after a successful ceremony,
  *  the Login screen uses it to step into the app (the store stays in local/guest mode;
  *  Firebase Auth is what carries the session, and the sync engine keys off it). */
@@ -79,14 +88,14 @@ export function FirebaseSignIn({ onSignedIn } = {}) {
   useEffect(() => {
     if (!mod?.fbSignInOutcome) return
     let live = true
-    mod.fbSignInOutcome().then(o => { if (live && o?.error) toast(accountErrorText(o) ? t(accountErrorText(o)) : t('Something went wrong')) }).catch(() => {})
+    mod.fbSignInOutcome().then(o => { if (live && o?.error) toast(fbActionError(o)) }).catch(() => {})
     return () => { live = false }
   }, [mod])
   if (!mod) return null
   const run = async (fn, okMsg) => {
     setBusy(true)
     try { await fn(); if (okMsg) toast(okMsg); if (onSignedIn) onSignedIn() }
-    catch (e) { if (e?.name !== 'NotAllowedError' && e?.name !== 'AbortError') toast(accountErrorText(e) ? t(accountErrorText(e)) : (e?.message || t('Something went wrong'))) }
+    catch (e) { if (e?.name !== 'NotAllowedError' && e?.name !== 'AbortError') toast(fbActionError(e)) }
     finally { setBusy(false) }
   }
   if (auth.user) return (
@@ -118,7 +127,7 @@ export default function FirebaseAccount() {
   const run = async (fn, okMsg) => {
     setBusy(true)
     try { await fn(); if (okMsg) toast(okMsg) }
-    catch (e) { if (e?.name !== 'NotAllowedError' && e?.name !== 'AbortError') toast(accountErrorText(e) ? t(accountErrorText(e)) : (e?.message || t('Something went wrong'))) }
+    catch (e) { if (e?.name !== 'NotAllowedError' && e?.name !== 'AbortError') toast(fbActionError(e)) }
     finally { setBusy(false) }
   }
   return (

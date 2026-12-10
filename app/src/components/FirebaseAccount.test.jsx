@@ -1,6 +1,6 @@
 // @vitest-environment happy-dom
 import { describe, expect, it } from 'vitest'
-import { sessionLabel, fbErrorMessage } from './FirebaseAccount.jsx'
+import { sessionLabel, fbErrorMessage, fbActionError } from './FirebaseAccount.jsx'
 
 /* The session's name and the words a failed Firebase Auth call is reported in.
    The label is the one the Cloud sync card has always used, now shared with the
@@ -49,5 +49,19 @@ describe('fbErrorMessage', () => {
   it('the redirect outcome shape ({ error, code, message }) words the same way', () => {
     expect(fbErrorMessage({ error: true, code: 'auth/provider-already-linked', message: 'Firebase: Error (auth/provider-already-linked).' }))
       .toBe('Google is already linked to this account.')
+  })
+})
+
+describe('fbActionError', () => {
+  const err = code => Object.assign(new Error('Firebase: Error (' + code + ').'), { code })
+  it('an unlisted auth code keeps the code for support, not just the generic sentence', () => {
+    expect(fbActionError(err('auth/too-many-requests'))).toBe('Something went wrong with Google sign-in. (auth/too-many-requests)')
+  })
+  it('a known code becomes its plain sentence', () => {
+    expect(fbActionError(err('auth/network-request-failed'))).toBe('The network failed. Check your connection and try again.')
+  })
+  it('a non-auth error keeps its own plain message, and a bare failure the generic words', () => {
+    expect(fbActionError(new Error('Sign in first'))).toBe('Sign in first')
+    expect(fbActionError(null)).toBe('Something went wrong')
   })
 })
