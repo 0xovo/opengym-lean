@@ -61,6 +61,57 @@ function cacheUsername(uid, name) {
   try { localStorage.setItem(usernameKeyFor(uid), name) } catch { /* storage unavailable: the name is a nicety */ }
 }
 
+// ---- whose profile is on this device
+// The store holds ONE profile copy. Once an account has synced here, that copy is
+// theirs: signing out detaches sync but leaves the copy in place, and without an
+// owner mark the next account to sign in would merge it into (or upload it as) its
+// own. The mark names the Firebase uid the local copy belongs to; a copy with no
+// mark is a guest's, and the first account to sign in adopts it as before. When a
+// different account attaches, the previous copy is stashed under its owner's uid
+// (unsynced edits and the running workout included) and restored if they return.
+const OWNER_KEY = 'gym_fb_owner'
+const stashKeyFor = uid => `gym_fb_stash:${uid}`
+// The owner also rides INSIDE the profile state (`_fbOwner`, stripped by
+// firestore-model.js before anything reaches the cloud), because the
+// separate mark and the profile blob are two writes that can disagree:
+// the profile persisted while the mark write failed (quota), and after a
+// reload the copy looked like a guest's and the next account adopted and
+// uploaded it; or the stale mark could not be removed either, and
+// resurrected after reload naming the previous account, so the next switch
+// stashed this profile over that account's copy. Written in the state, the
+// owner persists atomically with the contents it names. The separate key
+// stays as a mirror/fallback for copies saved before the field existed.
+// When neither can be written, the truth is kept in memory for the page
+// session (ownerOverride): the effective mark must never name a different
+// account than the store holds.
+let ownerOverride = null
+function readOwner() {
+  if (ownerOverride) return ownerOverride
+  const inState = syncStore?.getState()?.S?._fbOwner
+  if (typeof inState === 'string' && inState) return inState
+  try { return localStorage.getItem(OWNER_KEY) || null } catch { return null }
+}
+const stampOwner = (state, uid) => (state?._fbOwner === uid ? state : { ...state, _fbOwner: uid })
+function writeOwner(uid) {
+  try {
+    if (localStorage.getItem(OWNER_KEY) === uid) { ownerOverride = null; return true }
+    localStorage.setItem(OWNER_KEY, uid)
+    ownerOverride = null
+    return true
+  } catch {
+    // Drop the stale mark rather than leave it naming the previous account,
+    // and carry the owner in memory until a write succeeds again.
+    try { localStorage.removeItem(OWNER_KEY) } catch { /* the override still holds */ }
+    ownerOverride = uid
+    return false
+  }
+}
+function readStash(uid) {
+  try { const raw = localStorage.getItem(stashKeyFor(uid)); return raw ? JSON.parse(raw) : null } catch { return null }
+}
+function writeStash(uid, S) { try { localStorage.setItem(stashKeyFor(uid), JSON.stringify(S)) } catch { /* quota: isolation still wins */ } }
+function clearStash(uid) { try { localStorage.removeItem(stashKeyFor(uid)) } catch { /* overwritten next switch */ } }
+
 // ---- tiny auth-state pub/sub for the UI (components/FirebaseAccount.jsx, views/Login.jsx)
 let fbUser = null // { uid, username, email, displayName, provider, providers } | null:
 // username is the passkey account name saved on this device; email/displayName/provider
@@ -340,15 +391,31 @@ export async function fbLinkOutcome() {
   return linkRedirectOutcome({ pending, providers: currentFbUser()?.providers || [], redirect })
 }
 
-/** Unlink Google from the signed-in account. The passkey guard lives in the UI and,
- *  for passkey removal, on the server; Firebase itself also refuses to unlink an
- *  account's only provider. */
+/** The outcome of a Google SIGN-IN redirect once this page has come back from
+ *  it: { error: true, code, message } when it failed, null otherwise (a success
+ *  signs in through the auth listener; link returns are fbLinkOutcome's, and
+ *  this only peeks at their marks, never consumes them). Without a reader, a
+ *  failed redirect sign-in (the standalone and mobile path) silently looped
+ *  back to the login screen with no explanation. */
+export async function fbSignInOutcome() {
+  if (readLinkPendingRaw() !== null || sessionLinkFlagged() || !redirectOutcomePromise) return null
+  const outcome = await redirectOutcomePromise
+  return outcome && outcome.error ? outcome : null
+}
+
+/** Unlink Google from the signed-in account, through the project's own server:
+ *  it runs the last-method check against the current passkey list under the same
+ *  guard as passkey removal, so a stale tab can never unlink Google after another
+ *  tab removed the last passkey and leave the account with no way in. The client
+ *  never unlinks on its own. */
 export async function fbUnlinkGoogle() {
   await ensureFirebase()
-  if (!auth.currentUser) throw new Error('Sign in first')
-  const authMod = authModCache || (await import('firebase/auth'))
-  await authMod.unlink(auth.currentUser, 'google.com')
+  const token = auth.currentUser ? await auth.currentUser.getIdToken() : null
+  if (!token) throw new Error('Sign in first')
+  const out = await postJSON('/api/passkey/unlink-google', {}, token)
+  try { await auth.currentUser.reload() } catch { /* the provider list catches up on the next auth event */ }
   refreshFbUser()
+  return out
 }
 
 /** The account's sign-in methods, from the project's own server (the passkey
@@ -407,8 +474,24 @@ export async function fbAddPasskey() {
   return fbRegister(name) // register-options accepts it: the bearer token proves the account
 }
 
-export async function fbSignOut() {
+const SIGN_OUT_FLUSH_MS = 3000
+export async function fbSignOut(flushMs = SIGN_OUT_FLUSH_MS) {
   await ensureFirebase()
+  // Flush any push still inside its debounce window BEFORE signing out, while
+  // the client is still authenticated. The flush used to ride detach() on the
+  // auth-state callback, which only runs after sign-out completes, when the
+  // Firestore rules refuse every write: the last edit never reached the cloud.
+  // The attempt is BOUNDED: offline, batch.commit() waits for a backend
+  // acknowledgement that may never come, and an unbounded await would hold the
+  // sign-out (and the Settings button) hostage to connectivity. On timeout the
+  // pending edit stays in the local profile (and Firestore's offline queue), the
+  // owner mark keeps it that account's, and the next sign-in merges it up.
+  if (session) {
+    let tm
+    const deadline = new Promise(r => { tm = setTimeout(r, flushMs) })
+    try { await Promise.race([session.flushPush(), deadline]) } catch { /* sign-out proceeds regardless */ }
+    finally { clearTimeout(tm) }
+  }
   const { signOut } = await import('firebase/auth')
   await signOut(auth)
 }
@@ -423,10 +506,11 @@ export async function fbIdToken() {
 }
 
 // ---- sync engine
-export function startFirestoreSync(useStore) {
+export function startFirestoreSync(useStore, opts = {}) {
   if (started) return
   started = true
   syncStore = useStore
+  if (typeof opts.freshProfile === 'function') freshProfileFn = opts.freshProfile
   ensureFirebase().then(() => {
     const { onAuthStateChanged } = authModCache
     // A Google redirect (sign-in or account link) lands back on this page; its result
@@ -503,7 +587,8 @@ export function startFirestoreSync(useStore) {
 let authModCache = null
 
 let session = null // per-sign-in sync session, see attach()
-let syncStore = null // the store startFirestoreSync was given, for detach() to clear an offer
+let syncStore = null // the store startFirestoreSync was given, for detach() offers and wake re-attach
+let freshProfileFn = null // makes a new empty profile (the store's restartedState, via main.jsx)
 let wakeAttachInFlight = false // a wake-triggered re-attach is already running (see attach)
 function detach() {
   // An offered foreign backup belongs to the account that was signed in: it goes with
@@ -521,6 +606,13 @@ function detach() {
   if (sess.ready && (sess.pushTm || sess.pushOwed) && typeof sess.flushPush === 'function') {
     try { void sess.flushPush() } catch { /* fire-and-forget: a failed flush is a lost retry, not a blocked sign-out */ }
   }
+  // An attach parked in the tour wait (below) resolves only on a store change;
+  // if this session is superseded or signed out while the tour is up and no
+  // store change follows, that promise would hang forever — and a wake-triggered
+  // attach hanging there never clears wakeAttachInFlight, silently disabling
+  // wake recovery until reload. Detach is the currency-loss door, so it wakes
+  // the waiter; the attach then sees it is stale and settles.
+  if (sess.tourWake) { try { sess.tourWake() } catch { /* already settled */ } }
   for (const off of sess.unsubs) { try { off() } catch { /* already gone */ } }
   if (sess.pushTm) clearTimeout(sess.pushTm)
   if (sess.backoffTm) clearTimeout(sess.backoffTm)
@@ -562,7 +654,10 @@ async function attachSession(useStore, uid) {
     backoffUsed: false, // that backoff has already fired for the current owed push
     wakeOff: null, // removes this session's online/visibility listeners (detach)
     flushPush: null, // one immediate push attempt, for detach() to flush a pending push
+    tourWake: null, // resolves an attach parked in the tour wait, called by detach()
+    pushChain: Promise.resolve(), // pushes serialize on this (see enqueuePush)
   }
+  const inSandbox = () => !!useStore.getState().tourSandbox
 
   // ---- active backup: this device's identity, and the side docs (firestore-model.js)
   // The id is the one lib/push.js already persists for this browser (`gym_device`): a
@@ -580,6 +675,65 @@ async function attachSession(useStore, uid) {
   // session across a merge (carryActive in store/useStore.js). A backup with no unit of
   // its own is taken to already be in that unit.
   const convertBackup = (doc, to) => inUnitOf({ unit: doc?.unit || to?.unit || 'kg', active: doc.active }, to || {}).active
+
+  // Account isolation, synchronously at attach entry, before the first await:
+  // a local copy owned by a different account is stashed for its owner and
+  // swapped out for this account's own copy (its stash, or a fresh profile)
+  // right now, not after the cloud read. Isolation used to happen after
+  // readAll, so between B signing in and the read landing the store still
+  // held A's profile, editable, under B's live session: B's edits in that
+  // window were stashed under A, and if B's initial load failed B stayed
+  // signed in on A's profile indefinitely. Swapped at entry, the window's
+  // edits are B's, a failed load leaves B on B's own copy, and the merge
+  // below simply merges the cloud into whatever the store now holds.
+  // The one deferral is the tour: mid-tour the store holds the sandbox copy
+  // and the real profile is the tour's to hand back, so isolation waits for
+  // the tour wait below (sandbox edits are discarded on exit either way, so
+  // no real profile is editable in the meantime).
+  let isolated = false
+  let freshBase = false // foreign with no stash: the store holds a fresh placeholder
+  const isolate = () => {
+    if (isolated) return
+    isolated = true
+    const owner = readOwner()
+    if (owner && owner !== uid) {
+      writeStash(owner, S())
+      const stashed = readStash(uid)
+      // A stashed copy that is still a fresh placeholder (its first load
+      // never completed) counts as fresh too, via the flag below.
+      freshBase = !stashed || !!stashed._fbFreshBase
+      const base = stashed || (freshProfileFn ? freshProfileFn() : {})
+      const swapped = { ...base, active: stashed ? (base.active ?? null) : null }
+      // The fresh-placeholder fact rides inside the profile, like the
+      // owner: freshBase used to be a per-attach closure flag, so when the
+      // initial load failed and a wake event re-attached, the new closure
+      // saw this account's own copy, isolated nothing, and merged without
+      // preferring the cloud — the placeholder's meta defaults overwrote
+      // the cloud copy and pushed back. Persisted in the profile, the
+      // flag survives the re-attach (and a reload) until a load completes.
+      if (freshBase) swapped._fbFreshBase = true
+      else delete swapped._fbFreshBase
+      useStore.getState().replaceState(stampOwner(swapped, uid), false)
+    } else if (S()?._fbFreshBase) {
+      freshBase = true // re-attach after a failed first load: still a placeholder
+    }
+    if (!writeOwner(uid) && S()?._fbOwner !== uid) {
+      // The mirror mark could not be written: persist the owner inside the
+      // profile now, atomically with its contents, so a reload cannot find
+      // this copy ownerless (or under the stale mark) and hand it to the
+      // next account. Only on this failure path: a replaceState here bumps
+      // the profile stamp, and doing it on every adoption would skew the
+      // initial merge toward the local copy. When the mirror is durable,
+      // the merge below (or the empty-cloud upload) persists the stamped
+      // copy anyway. A second pass covers a tab-join inside replaceState
+      // merging the field away; after it the store's own write is the
+      // saved copy, so no further join can drop it.
+      for (let i = 0; i < 2 && S()?._fbOwner !== uid; i++) {
+        useStore.getState().replaceState(stampOwner(S(), uid), false)
+      }
+    }
+  }
+  if (!inSandbox()) isolate()
 
   const readAll = async () => {
     const [metaSnap, ...snaps] = await Promise.all([
@@ -604,8 +758,25 @@ async function attachSession(useStore, uid) {
   // push simply re-queues the rest (re-writing a doc that already landed is a no-op
   // in effect — same content, same hash).
   const PUSH_CHUNK = 400
-  const push = async state => {
-    if (!sess.ready || session !== sess) return
+  const push = async (state, { detachedFlush = false } = {}) => {
+    if (!sess.ready) return
+    // A superseded session never writes again — except detach()'s own flush,
+    // which captured its state before teardown and is the last word for the
+    // account that just left (see flushPush below). One exception to the
+    // exception: if the SAME account has since signed back in, the newer
+    // session's attach already merged the local copy (this snapshot's edit
+    // included) and may have pushed newer edits since; the stale flush
+    // diffs against the old session's known and would write its older
+    // version back over them, so it is dropped. A different account (or
+    // signed out) still lets it land: nobody else merged that copy.
+    if (session !== sess && !detachedFlush) return
+    if (detachedFlush && session && session !== sess && session.uid === sess.uid) return
+    // The tour's sandbox copy is never uploaded: its sample routines and workouts
+    // are a stand-in, and the real profile returns when the tour exits. A
+    // detached flush checked the sandbox when it captured its state, so it is
+    // exempt here: the tour starting after the capture must not strand the
+    // real profile's last edit.
+    if (!detachedFlush && inSandbox()) return
     const split = splitState(state)
     const hashes = splitHashes(split)
     const ops = []
@@ -637,6 +808,13 @@ async function attachSession(useStore, uid) {
     }
     if (!ops.length) { sess.known = hashes; sess.backupHash = backupHash; return }
     for (let i = 0; i < ops.length; i += PUSH_CHUNK) {
+      // Superseded while queued or between chunks: stop before issuing the
+      // next commit (a commit already issued cannot be recalled, but no
+      // further chunk may follow it). A detached flush for a different
+      // account keeps its first chunk, as before; session === null is
+      // detach()'s own flush finishing, and that one may land.
+      if (session && session !== sess && (!detachedFlush || session.uid === sess.uid)) return
+      if (i > 0 && session && session !== sess) return
       const batch = fs.writeBatch(db)
       for (const op of ops.slice(i, i + PUSH_CHUNK)) {
         if (op.del) batch.delete(op.ref); else batch.set(op.ref, op.v)
@@ -663,7 +841,16 @@ async function attachSession(useStore, uid) {
       void runPush()
     }, PUSH_RETRY_MS)
   }
-  const runPush = async () => {
+  // Pushes serialize on sess.pushChain: unserialized, an edit during a multi-chunk
+  // push started a second push diffing from the same stale known, and the write
+  // order (old chunk, newer batch, old chunk) reverted the newer value in the
+  // cloud. Queued, each push diffs from the known the previous one stored.
+  const enqueuePush = fn => {
+    const run = () => fn()
+    sess.pushChain = sess.pushChain.then(run, run)
+    return sess.pushChain
+  }
+  const runPush = () => enqueuePush(async () => {
     if (!sess.ready || session !== sess) return
     try {
       await push(S())
@@ -680,10 +867,24 @@ async function attachSession(useStore, uid) {
       sess.pushOwed = true
       schedulePushBackoff()
     }
-  }
-  // detach()'s sign-out flush: the raw push, once, with no retry bookkeeping — the
+  })
+  // detach()'s sign-out flush: the raw push, once, with no retry bookkeeping: the
   // session is going away, so an owed-mark or a backoff would have nothing to serve.
-  sess.flushPush = () => push(S()).catch(e => console.warn('[fb-sync] push failed', e))
+  // It queues behind any push already in flight, so it writes the latest state last.
+  // The state is captured NOW, synchronously: queued, this flush runs after
+  // detach() has nulled the session (the old currency guard then dropped it
+  // entirely, and the pending edit never reached the cloud) or after the next
+  // account swapped the store (reading S() then would upload their profile
+  // under this account). The snapshot is this account's last word, and push's
+  // detachedFlush path lets it land. A sandbox copy is never captured: the
+  // real profile is the tour's to hand back, still owner-marked on the device.
+  sess.flushPush = () => {
+    const state = S()
+    const sandbox = inSandbox()
+    return enqueuePush(() => (sandbox
+      ? undefined
+      : push(state, { detachedFlush: true }).catch(e => console.warn('[fb-sync] push failed', e))))
+  }
 
   // ---- wake triggers: 'online' and return-to-visible re-check a hurt session
   // Installed BEFORE the initial load, so a load that throws still leaves them armed
@@ -716,39 +917,83 @@ async function attachSession(useStore, uid) {
 
   // ---- initial load: upload-on-first-sign-in, else merge cloud into local
   const { exists, split, joined } = await readAll()
+  // Signed out (or another account attached) while the read was in flight: this
+  // result is stale and must not hydrate the store the new state owns.
+  if (session !== sess) return
+  // The tour's sandbox copy must never be merged or uploaded: wait for the real
+  // profile to come back before touching local state.
+  while (inSandbox() && session === sess) {
+    await new Promise(resolve => {
+      const off = useStore.subscribe(() => { if (!inSandbox() || session !== sess) { off(); resolve() } })
+      // detach() resolves this too (see there): superseded or signed out with
+      // no store change following must still settle the attach.
+      sess.tourWake = () => { off(); resolve() }
+    })
+    sess.tourWake = null
+  }
+  if (session !== sess) return
   sess.remote = joined
+  isolate() // no-op unless the tour deferred it; the store holds this account's copy
   // The account's active backups, read with the rest of the initial load: what this
   // fresh start may do with them is resolveActiveBackup's call (firestore-model.js) —
-  // provably this device's comes back live, any other is only offered. A local session
-  // already running (the saved copy survived) settles it: nothing is restored or offered.
+  // provably this device's comes back live, any other is only offered. The decision is
+  // made below, now that isolation has settled whose local copy is in the store.
   const backupDocs = await readBackups().catch(() => [])
+  if (session !== sess) return
   sess.backupHash = ownId ? activeBackupHash(backupDocs.find(d => d?.deviceId === ownId) || null) : null
-  const backupDecision = resolveActiveBackup(backupDocs, { deviceId: ownId, localActive: S().active || null })
+  let backupDecision = { restore: null, offer: null }
   if (!exists && Object.values(split.lists).every(m => m.size === 0)) {
     sess.known = { meta: null, lists: { workouts: new Map(), routines: new Map(), exercises: new Map(), bodyweight: new Map(), measurements: new Map() } }
+    backupDecision = resolveActiveBackup(backupDocs, { deviceId: ownId, localActive: S().active || null })
     if (backupDecision.restore) {
       const cur = S()
       useStore.getState().replaceState({ ...cur, active: convertBackup(backupDecision.restore, cur) }, false)
     }
     sess.ready = true
-    await push(S())
+    clearStash(uid)
+    await enqueuePush(() => push(S()))
+    // The adopted copy is this account's now; make sure the owner field is
+    // in the persisted profile, not only in the mirror mark, and the
+    // fresh-placeholder flag is spent.
+    if (S()?._fbOwner !== uid || S()?._fbFreshBase) {
+      const done = stampOwner(S(), uid)
+      delete done._fbFreshBase
+      useStore.getState().replaceState(done, false)
+    }
   } else {
     sess.known = splitHashes(split)
     const local = S()
-    const merged = mergeStates(joined, local)
+    // A fresh placeholder base (foreign account, no stash) must not win meta
+    // fields over the cloud copy with its defaults: prefer the cloud side,
+    // lists still union, so anything created during the load window survives.
+    const merged = mergeStates(joined, local, freshBase ? { prefer: 'a' } : undefined)
     merged.active = local.active // a workout in progress is this device's alone
+    backupDecision = resolveActiveBackup(backupDocs, { deviceId: ownId, localActive: merged.active || null })
     if (backupDecision.restore) merged.active = convertBackup(backupDecision.restore, merged)
+    merged._fbOwner = uid // the merge drops the device-local field; restore it
+    delete merged._fbFreshBase // the load completed: no longer a placeholder
     if (entryHash(merged) !== entryHash(local)) useStore.getState().replaceState(merged, false)
     sess.ready = true
-    await push(useStore.getState().S)
+    clearStash(uid)
+    await enqueuePush(() => push(useStore.getState().S))
   }
   useStore.getState().offerActiveBackup?.(backupDecision.offer)
 
   // ---- live: snapshots from other devices merge in; our own pushes echo back identical
   const onSnap = async () => {
     if (!sess.ready || session !== sess) return
+    // No hydration into the tour's sandbox copy; leaving the tour re-runs this.
+    if (inSandbox()) return
     const fresh = await readAll().catch(() => null)
-    if (!fresh || session !== sess) return
+    // Re-check the sandbox AFTER the read, not just at entry: the tour may
+    // have started while readAll was in flight, and hydrating then would merge
+    // the remote change into the sandbox copy while advancing remote/known to
+    // the fresh cloud state — on tour exit the re-read would look like an echo,
+    // the change would never reach the real profile, and the exit push would
+    // diff stale local state against known=fresh and write it back over the
+    // remote change. Returning untouched leaves remote/known stale, so the
+    // exit re-read hydrates it into the real profile instead.
+    if (!fresh || session !== sess || inSandbox()) return
     // A backup can move on its own (another device starts or finishes a workout): the
     // offer follows it even when the merged state below turns out unchanged. A backup
     // is never restored live from a snapshot — that is the initial load's call only.
@@ -763,6 +1008,8 @@ async function attachSession(useStore, uid) {
     const local = S()
     const merged = mergeStates(fresh.joined, local)
     merged.active = local.active
+    merged._fbOwner = uid
+    delete merged._fbFreshBase
     if (entryHash(merged) !== entryHash(local)) useStore.getState().replaceState(merged, false)
     await runPush() // converge: local-only extras go up, tombstoned docs go away
   }
@@ -781,10 +1028,28 @@ async function attachSession(useStore, uid) {
   sess.unsubs.push(fs.onSnapshot(collRef(ACTIVE_BACKUP_COLL), onSnap, onSnapError))
 
   // ---- local changes go up, debounced, doc-diffed (in push)
+  let wasSandbox = inSandbox()
   sess.storeOff = useStore.subscribe(() => {
     if (!sess.ready || session !== sess) return
+    // Inside the tour nothing is owed: the visible copy is a stand-in. Leaving
+    // the tour hands the real profile back in the same change: owe a push of it
+    // and re-read the cloud, so whatever arrived during the tour hydrates now.
+    if (inSandbox()) { wasSandbox = true; return }
+    const exitedTour = wasSandbox
+    wasSandbox = false
     sess.pushOwed = true // owed from this moment until a push is proven to have landed
     clearTimeout(sess.pushTm)
     sess.pushTm = setTimeout(() => { sess.pushTm = null; void runPush() }, PUSH_DEBOUNCE_MS)
+    if (exitedTour) void onSnap()
   })
+  // An edit that landed while the initial load was still in flight had no
+  // subscription to owe it: if the current state differs from what the cloud is
+  // believed to hold, push once now instead of waiting for the next edit.
+  const cur = splitHashes(splitState(S()))
+  const differs = cur.meta !== sess.known.meta
+    || Object.entries(cur.lists).some(([coll, m]) => {
+      const knownMap = sess.known.lists[coll] || new Map()
+      return m.size !== knownMap.size || [...m].some(([k, v]) => knownMap.get(k) !== v)
+    })
+  if (differs && !inSandbox()) { sess.pushOwed = true; void runPush() }
 }
