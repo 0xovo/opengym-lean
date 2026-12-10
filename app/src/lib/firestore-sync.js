@@ -299,6 +299,12 @@ let redirectOutcomePromise = null // set by startFirestoreSync from getRedirectR
 // | null. fbLinkOutcome hands it out once.
 let linkOutcome = undefined
 let linkOutcomePromise = null
+// Whether the startup reconciliation claimed this page's redirect return as a
+// LINK return (a pending mark for the signed-in account). fbSignInOutcome
+// waits for that decision instead of peeking at the marks, which raced the
+// reconciliation clearing them. The sign-in error is handed out once.
+let linkRedirectClaimed = false
+let signInOutcomeHandedOut = false
 // Resolved by the first onAuthStateChanged with the described user (or null): the
 // reconciliation needs the account's providers as they stand after the return.
 let firstAuthResolve = null
@@ -393,12 +399,22 @@ export async function fbLinkOutcome() {
 
 /** The outcome of a Google SIGN-IN redirect once this page has come back from
  *  it: { error: true, code, message } when it failed, null otherwise (a success
- *  signs in through the auth listener; link returns are fbLinkOutcome's, and
- *  this only peeks at their marks, never consumes them). Without a reader, a
- *  failed redirect sign-in (the standalone and mobile path) silently looped
- *  back to the login screen with no explanation. */
+ *  signs in through the auth listener; link returns are fbLinkOutcome's).
+ *  Without a reader, a failed redirect sign-in (the standalone and mobile
+ *  path) silently looped back to the login screen with no explanation.
+ *
+ *  Whose return this was is the startup reconciliation's call, so this waits
+ *  for it rather than peeking at the link marks: the peek raced the
+ *  reconciliation clearing them. Before the clear, a foreign or stale mark
+ *  suppressed a genuine sign-in error; after it, a real link return's error
+ *  surfaced here as well as in the Sign-in methods card. The claim is keyed
+ *  on the mark's account and a live session (see startFirestoreSync), and
+ *  the error is handed out exactly once. */
 export async function fbSignInOutcome() {
-  if (readLinkPendingRaw() !== null || sessionLinkFlagged() || !redirectOutcomePromise) return null
+  if (!redirectOutcomePromise || signInOutcomeHandedOut) return null
+  signInOutcomeHandedOut = true
+  if (linkOutcomePromise) await linkOutcomePromise.catch(() => {})
+  if (linkRedirectClaimed) return null
   const outcome = await redirectOutcomePromise
   return outcome && outcome.error ? outcome : null
 }
@@ -545,7 +561,15 @@ export function startFirestoreSync(useStore, opts = {}) {
         const redirect = await redirectOutcomePromise
         const user = await firstAuthPromise
         const foreign = !!mark?.uid && (!user || mark.uid !== user.uid)
-        const pending = !foreign && (!!mark || hadSession)
+        // A link return implies a signed-in session: marks with nobody
+        // signed in are stale leftovers (an ownerless legacy mark, a session
+        // flag whose session is gone), not this return's claim. Claiming
+        // them would swallow a genuine sign-in redirect error into the
+        // link outcome, where the signed-out login screen never sees it.
+        // No age expiry on a same-account mark: it deliberately survives
+        // the app being killed mid-round-trip, however long that takes.
+        const pending = !foreign && !!user && (!!mark || hadSession)
+        linkRedirectClaimed = pending
         // The first auth snapshot can predate the link landing (the listener
         // is not guaranteed to refire for a link): reload the live user and
         // decide from what the account holds NOW, not from that snapshot.
@@ -916,30 +940,46 @@ async function attachSession(useStore, uid) {
   }
 
   // ---- initial load: upload-on-first-sign-in, else merge cloud into local
-  const { exists, split, joined } = await readAll()
-  // Signed out (or another account attached) while the read was in flight: this
-  // result is stale and must not hydrate the store the new state owns.
-  if (session !== sess) return
-  // The tour's sandbox copy must never be merged or uploaded: wait for the real
-  // profile to come back before touching local state.
-  while (inSandbox() && session === sess) {
-    await new Promise(resolve => {
-      const off = useStore.subscribe(() => { if (!inSandbox() || session !== sess) { off(); resolve() } })
-      // detach() resolves this too (see there): superseded or signed out with
-      // no store change following must still settle the attach.
-      sess.tourWake = () => { off(); resolve() }
-    })
-    sess.tourWake = null
+  // The tour's sandbox copy must never be merged or uploaded, and the backup
+  // read below is an await the tour can start inside: a single tour wait
+  // before it left that window open, and the merge then landed in the
+  // sandbox while remote/known advanced to the fresh cloud state, so on
+  // tour exit the change looked like an echo and the exit push wrote the
+  // stale real profile back over it. So the reads loop: if the tour is up
+  // when the backup read lands, nothing has been touched yet (no merge, no
+  // offer, remote/known unadvanced) and the load waits the tour out and
+  // re-reads, since the cloud may have moved meanwhile.
+  const waitOutTour = async () => {
+    while (inSandbox() && session === sess) {
+      await new Promise(resolve => {
+        const off = useStore.subscribe(() => { if (!inSandbox() || session !== sess) { off(); resolve() } })
+        // detach() resolves this too (see there): superseded or signed out with
+        // no store change following must still settle the attach.
+        sess.tourWake = () => { off(); resolve() }
+      })
+      sess.tourWake = null
+    }
   }
-  if (session !== sess) return
+  let exists, split, joined, backupDocs
+  for (;;) {
+    const read = await readAll()
+    // Signed out (or another account attached) while a read was in flight:
+    // this result is stale and must not hydrate the store the new state owns.
+    if (session !== sess) return
+    ;({ exists, split, joined } = read)
+    await waitOutTour()
+    if (session !== sess) return
+    isolate() // no-op unless the tour deferred it; the store holds this account's copy
+    // The account's active backups, read with the rest of the initial load:
+    // what this fresh start may do with them is resolveActiveBackup's call
+    // (firestore-model.js): provably this device's comes back live, any
+    // other is only offered. The decision is made below, now that isolation
+    // has settled whose local copy is in the store.
+    backupDocs = await readBackups().catch(() => [])
+    if (session !== sess) return
+    if (!inSandbox()) break
+  }
   sess.remote = joined
-  isolate() // no-op unless the tour deferred it; the store holds this account's copy
-  // The account's active backups, read with the rest of the initial load: what this
-  // fresh start may do with them is resolveActiveBackup's call (firestore-model.js) —
-  // provably this device's comes back live, any other is only offered. The decision is
-  // made below, now that isolation has settled whose local copy is in the store.
-  const backupDocs = await readBackups().catch(() => [])
-  if (session !== sess) return
   sess.backupHash = ownId ? activeBackupHash(backupDocs.find(d => d?.deviceId === ownId) || null) : null
   let backupDecision = { restore: null, offer: null }
   if (!exists && Object.values(split.lists).every(m => m.size === 0)) {
@@ -954,8 +994,14 @@ async function attachSession(useStore, uid) {
     await enqueuePush(() => push(S()))
     // The adopted copy is this account's now; make sure the owner field is
     // in the persisted profile, not only in the mirror mark, and the
-    // fresh-placeholder flag is spent.
-    if (S()?._fbOwner !== uid || S()?._fbFreshBase) {
+    // fresh-placeholder flag is spent. The push above is an await a switch
+    // (or the tour) can land inside: stamping then would name this account
+    // over the next account's live profile (or the sandbox copy), and the
+    // next switch would stash their data under this uid. A skipped stamp
+    // is safe: the mirror mark (or isolate's in-profile stamp when the
+    // mirror write failed) already names the owner, and the next load
+    // stamps again.
+    if (session === sess && !inSandbox() && (S()?._fbOwner !== uid || S()?._fbFreshBase)) {
       const done = stampOwner(S(), uid)
       delete done._fbFreshBase
       useStore.getState().replaceState(done, false)
@@ -977,7 +1023,14 @@ async function attachSession(useStore, uid) {
     clearStash(uid)
     await enqueuePush(() => push(useStore.getState().S))
   }
-  useStore.getState().offerActiveBackup?.(backupDecision.offer)
+  // The initial push is an await a switch (or the tour) can land inside.
+  // Superseded there, this account's foreign-device workout must not be
+  // offered into the next account's store (they could resume it, and it
+  // would back up under them), and a dead session installs no listeners.
+  // Tour up during the push: no offer into the sandbox either; leaving
+  // the tour re-reads and offers into the real profile.
+  if (session !== sess) return
+  if (!inSandbox()) useStore.getState().offerActiveBackup?.(backupDecision.offer)
 
   // ---- live: snapshots from other devices merge in; our own pushes echo back identical
   const onSnap = async () => {
@@ -998,7 +1051,13 @@ async function attachSession(useStore, uid) {
     // offer follows it even when the merged state below turns out unchanged. A backup
     // is never restored live from a snapshot — that is the initial load's call only.
     const docs = await readBackups().catch(() => null)
-    if (docs && session === sess) {
+    // The backup read is another await the tour (or a switch) can land
+    // inside: re-check before the offer and before remote/known advance
+    // below, or the offer and the merge go into the sandbox copy and the
+    // exit push reverts the remote change. Returning untouched leaves the
+    // exit re-read to hydrate and offer into the real profile.
+    if (session !== sess || inSandbox()) return
+    if (docs) {
       const decision = resolveActiveBackup(docs, { deviceId: ownId, localActive: S().active || null })
       useStore.getState().offerActiveBackup?.(decision.offer)
     }

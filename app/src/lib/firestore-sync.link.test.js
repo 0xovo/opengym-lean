@@ -210,3 +210,55 @@ describe('the redirect return', { timeout: 30000 }, () => {
     expect(localStorage.getItem('gym_fb_link_pending')).toBeNull()
   })
 })
+
+describe('fbSignInOutcome', { timeout: 30000 }, () => {
+  const redirectError = () => Object.assign(
+    new Error('Firebase: Error (auth/credential-already-in-use).'),
+    { code: 'auth/credential-already-in-use' },
+  )
+
+  it('a foreign link mark does not suppress a genuine sign-in error, asked before reconciliation', async () => {
+    localStorage.setItem('gym_fb_link_pending', JSON.stringify({ uid: 'someone-else', at: Date.now() }))
+    h.redirectResult = { throw: redirectError() }
+    await boot()
+    const pending = mod.fbSignInOutcome() // asked while the mark still stands
+    h.authCb(null) // signed out: the mark is not this return's claim
+    await flush(30)
+    await expect(pending).resolves.toMatchObject({ error: true, code: 'auth/credential-already-in-use' })
+    await expect(mod.fbSignInOutcome()).resolves.toBeNull() // handed out once
+    await expect(mod.fbLinkOutcome()).resolves.toBeNull()
+  })
+
+  it('stale ownerless marks with nobody signed in do not suppress a sign-in error', async () => {
+    localStorage.setItem('gym_fb_link_pending', '1')
+    sessionStorage.setItem('gym_fb_link_redirect', '1')
+    h.redirectResult = { throw: redirectError() }
+    await boot()
+    h.authCb(null)
+    await flush(30)
+    await expect(mod.fbSignInOutcome()).resolves.toMatchObject({ error: true, code: 'auth/credential-already-in-use' })
+    await expect(mod.fbLinkOutcome()).resolves.toBeNull()
+  })
+
+  it('a real link return error is the link card outcome only, never the login screen one', async () => {
+    localStorage.setItem('gym_fb_link_pending', JSON.stringify({ uid: 'u1', at: Date.now() }))
+    h.redirectResult = { throw: redirectError() }
+    await boot()
+    const user = passkeyUser()
+    h.authObj.currentUser = user
+    h.authCb(user)
+    await flush(30) // reconciliation has claimed the return and cleared the mark
+    expect(localStorage.getItem('gym_fb_link_pending')).toBeNull()
+    await expect(mod.fbSignInOutcome()).resolves.toBeNull()
+    await expect(mod.fbLinkOutcome()).resolves.toMatchObject({ error: true, code: 'auth/credential-already-in-use' })
+  })
+
+  it('no link mark: a failed sign-in redirect surfaces once', async () => {
+    h.redirectResult = { throw: redirectError() }
+    await boot()
+    h.authCb(null)
+    await flush(30)
+    await expect(mod.fbSignInOutcome()).resolves.toMatchObject({ error: true, code: 'auth/credential-already-in-use' })
+    await expect(mod.fbSignInOutcome()).resolves.toBeNull()
+  })
+})

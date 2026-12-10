@@ -20,6 +20,7 @@ const h = vi.hoisted(() => ({
   commitGate: null, // when set, commits wait for this promise
   commitGateOnce: null, // when set, only the next commit waits for this promise
   readGate: null, // when set, reads wait for this promise
+  backupReadGate: null, // when set, activeBackup reads wait for this promise
 }))
 
 vi.mock('firebase/app', () => ({ initializeApp: () => ({}) }))
@@ -51,6 +52,7 @@ vi.mock('firebase/firestore', () => {
       return { exists: () => h.docs.has(r.path), data: () => clone(h.docs.get(r.path)) }
     },
     getDocs: async c => {
+      if (h.backupReadGate && c.path.endsWith('/activeBackup')) await h.backupReadGate
       if (h.readGate) await h.readGate
       if (h.failReads) throw new Error('read failed')
       return {
@@ -160,7 +162,7 @@ beforeEach(() => {
   h.docs = new Map(); h.commits = 0; h.batchSizes = []; h.authCb = null
   h.failCommits = 0; h.failReads = false; h.getDocCalls = 0; h.snapErrs = []; h.snapCbs = []
   h.authedUid = null; h.authObj.currentUser = null
-  h.hangCommits = false; h.commitGate = null; h.commitGateOnce = null; h.readGate = null
+  h.hangCommits = false; h.commitGate = null; h.commitGateOnce = null; h.readGate = null; h.backupReadGate = null
 })
 afterEach(() => { localStorage.clear(); vi.restoreAllMocks() })
 
@@ -675,5 +677,155 @@ describe('firestore-sync detached flush vs a newer same-account session', { time
     await tick(1000)
     await flush(20)
     expect(h.docs.get('users/uA/routines/r1').name).toBe('v4')
+  }, 40000)
+})
+
+describe('firestore-sync active-backup races', { timeout: 60000 }, () => {
+  const backupSession = {
+    id: 'run-foreign', name: 'Push', start: 1234, cur: 0,
+    entries: [{ id: '0025', sets: [{ w: 60, r: 5, done: true }] }],
+  }
+  const foreignBackup = uid => h.docs.set(`users/${uid}/activeBackup/dev_other456`, {
+    active: clone(backupSession), deviceId: 'dev_other456', unit: 'kg', updatedAt: 100,
+  })
+  const sample = () => baseS({ routines: [{ id: 'r-sample', name: 'Sample Day' }] })
+  // An earlier quota test's setItem spy leaks across tests in this
+  // environment (see the reload tests above): pin the prototype's real
+  // methods so owner-mark writes behave in the switch tests.
+  const pinStorage = () => {
+    vi.restoreAllMocks()
+    const proto = Object.getPrototypeOf(localStorage)
+    for (const m of ['setItem', 'removeItem']) {
+      Object.defineProperty(localStorage, m, { value: proto[m].bind(localStorage), configurable: true, writable: true })
+    }
+  }
+
+  it('tour starting during the initial backup read: merge waits, sandbox untouched, remote hydrates on exit', async () => {
+    localStorage.setItem('gym_device', 'dev_mine123')
+    h.docs.set('users/u1', { unit: 'kg', week: {}, dayPlan: {}, exWeights: {} })
+    h.docs.set('users/u1/routines/r-remote', { id: 'r-remote', name: 'From Phone' })
+    foreignBackup('u1')
+    let release
+    h.backupReadGate = new Promise(r => { release = r })
+    await signIn(baseS({ routines: [{ id: 'r-real', name: 'Real Day' }] }))
+    await flush(10) // attach is parked in readBackups, after readAll
+    const real = store.state.S
+    store.setTour(true, sample())
+    release()
+    h.backupReadGate = null
+    await flush(30)
+    // The backup read landed mid-tour: no merge and no offer into the sandbox.
+    expect(store.state.S.routines.map(r => r.id)).toEqual(['r-sample'])
+    expect(store.state.offers.filter(Boolean)).toEqual([])
+    store.setTour(false, real)
+    await waitFor(() => store.state.S.routines.some(r => r.id === 'r-remote'), 20000)
+    expect(store.state.S.routines.map(r => r.id)).toContain('r-real')
+    expect(store.state.offers.filter(Boolean).at(-1)?.deviceId).toBe('dev_other456')
+    await tick(1200) // the push after the load must not revert the remote doc or upload the sample
+    await flush(20)
+    expect(h.docs.has('users/u1/routines/r-remote')).toBe(true)
+    expect(h.docs.has('users/u1/routines/r-sample')).toBe(false)
+  }, 40000)
+
+  it('tour starting during a snapshot backup read: offer and merge wait for the real profile', async () => {
+    localStorage.setItem('gym_device', 'dev_mine123')
+    await signIn(baseS({ routines: [{ id: 'r-real', name: 'Real Day' }] }))
+    const real = store.state.S
+    h.docs.set('users/u1/routines/r-remote', { id: 'r-remote', name: 'From Phone' })
+    foreignBackup('u1')
+    let release
+    h.backupReadGate = new Promise(r => { release = r })
+    const pending = [...h.snapCbs].map(cb => cb()) // onSnap reads park in readBackups
+    await flush(10)
+    store.setTour(true, sample())
+    release()
+    h.backupReadGate = null
+    await Promise.all(pending)
+    await flush(20)
+    expect(store.state.S.routines.map(r => r.id)).toEqual(['r-sample'])
+    expect(store.state.offers.filter(Boolean)).toEqual([])
+    store.setTour(false, real)
+    await waitFor(() => store.state.S.routines.some(r => r.id === 'r-remote'), 20000)
+    expect(store.state.offers.filter(Boolean).at(-1)?.deviceId).toBe('dev_other456')
+    await tick(1200) // the exit push must not delete the remote doc
+    await flush(20)
+    expect(h.docs.has('users/u1/routines/r-remote')).toBe(true)
+    expect(h.docs.has('users/u1/routines/r-sample')).toBe(false)
+  }, 40000)
+
+  it('switching accounts during the initial push: the old account backup is never offered to the new one', async () => {
+    pinStorage()
+    localStorage.setItem('gym_device', 'dev_mine123')
+    foreignBackup('uB') // B cloud: no meta yet, another device's workout waiting
+    let release
+    h.commitGateOnce = new Promise(r => { release = r })
+    await signIn(baseS({ routines: [{ id: 'r-b', name: 'B Day' }] }), 'uB')
+    await flush(10) // B initial push is parked inside its commit
+    // Switch to C, keeping authedUid on uB until B's commit is released: a
+    // commit already issued under B can land after the switch (the server
+    // accepted it), and B's attach then resumes into C's store. C's own
+    // push is refused meanwhile; wake recovery completes it below.
+    h.authObj.currentUser = { uid: 'uC', getIdToken: async () => 'tok', reload: async () => {} }
+    h.authCb({ uid: 'uC', email: '', displayName: '', providerData: [] })
+    await flush(30)
+    expect(store.state.S.routines).toEqual([]) // C fresh placeholder, B copy stashed
+    const offersAtSwitch = store.state.offers.length
+    release()
+    await flush(30)
+    expect(store.state.offers.slice(offersAtSwitch).filter(Boolean)).toEqual([])
+    expect(store.state.pendingActive ?? null).toBeNull()
+    expect(store.state.S._fbOwner).toBe('uC')
+    h.authedUid = 'uC'
+    window.dispatchEvent(new Event('online')) // C attach completes on wake
+    await flush(40)
+    expect(store.state.offers.filter(Boolean)).toEqual([])
+    expect(h.docs.has('users/uC/activeBackup/dev_other456')).toBe(false)
+  }, 40000)
+
+  it('tour starting during the initial push: no offer into the sandbox, offered on exit', async () => {
+    localStorage.setItem('gym_device', 'dev_mine123')
+    foreignBackup('u1')
+    let release
+    h.commitGateOnce = new Promise(r => { release = r })
+    await signIn(baseS({ routines: [{ id: 'r-real', name: 'Real Day' }] }))
+    await flush(10) // initial push parked inside its commit
+    const real = store.state.S
+    store.setTour(true, sample())
+    release()
+    await flush(30)
+    expect(store.state.S.routines.map(r => r.id)).toEqual(['r-sample'])
+    expect(store.state.offers.filter(Boolean)).toEqual([])
+    store.setTour(false, real)
+    await waitFor(() => store.state.offers.filter(Boolean).at(-1)?.deviceId === 'dev_other456', 20000)
+    expect(h.docs.has('users/u1/routines/r-sample')).toBe(false)
+  }, 40000)
+
+  it('switching accounts during an empty-cloud push: the next profile keeps its own owner stamp', async () => {
+    pinStorage()
+    await signIn(baseS({ routines: [{ id: 'r-a', name: 'A Day' }] }), 'uA')
+    await mod.fbSignOut()
+    await flush(20)
+    let release
+    h.commitGateOnce = new Promise(r => { release = r })
+    h.authObj.currentUser = { uid: 'uB', getIdToken: async () => 'tok', reload: async () => {} }
+    h.authedUid = 'uB'
+    h.authCb({ uid: 'uB', email: '', displayName: '', providerData: [] })
+    await flush(20) // B empty-cloud initial push parked inside its commit
+    // Switch to C with B's issued commit still to land (see the offer test).
+    h.authObj.currentUser = { uid: 'uC', getIdToken: async () => 'tok', reload: async () => {} }
+    h.authCb({ uid: 'uC', email: '', displayName: '', providerData: [] })
+    await flush(30)
+    expect(store.state.S._fbOwner).toBe('uC')
+    release() // B attach resumes after its push: it must not stamp uB over C profile
+    await flush(30)
+    expect(store.state.S._fbOwner).toBe('uC')
+    expect(store.state.S.routines).toEqual([])
+    expect(localStorage.getItem('gym_fb_owner')).toBe('uC')
+    h.authedUid = 'uC'
+    window.dispatchEvent(new Event('online'))
+    await flush(40)
+    expect(store.state.S._fbOwner).toBe('uC')
+    expect(h.docs.has('users/uB/routines/r-b')).toBe(false) // B placeholder had nothing to upload
+    expect([...h.docs.keys()].filter(k => k.startsWith('users/uC/routines/'))).toEqual([])
   }, 40000)
 })
